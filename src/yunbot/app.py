@@ -743,11 +743,39 @@ class Application:
     async def run(self, *, stop_event: asyncio.Event | None = None) -> None:
         """Start full application and block until `stop_event` fires or polling exits."""
         ev = stop_event or asyncio.Event()
-        await self.start(enable_polling=True)
+        if ev.is_set():
+            return
+
+        stop_waiter = asyncio.create_task(ev.wait(), name="yunbot-stop-waiter")
+        start_task = asyncio.create_task(
+            self.start(enable_polling=True),
+            name="yunbot-startup",
+        )
+        try:
+            await asyncio.wait(
+                {start_task, stop_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not start_task.done():
+                start_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await start_task
+                return
+            await start_task
+        except BaseException:
+            if not start_task.done():
+                start_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await start_task
+            if not stop_waiter.done():
+                stop_waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await stop_waiter
+            raise
+
         try:
             assert self._polling_task is not None
-            stop_waiter = asyncio.create_task(ev.wait(), name="yunbot-stop-waiter")
-            try:
+            if not ev.is_set():
                 done, _ = await asyncio.wait(
                     {self._polling_task, stop_waiter},
                     return_when=asyncio.FIRST_COMPLETED,
@@ -756,10 +784,9 @@ class Application:
                     exc = self._polling_task.exception()
                     if exc is not None:
                         raise exc
-            finally:
-                if not stop_waiter.done():
-                    stop_waiter.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await stop_waiter
         finally:
+            if not stop_waiter.done():
+                stop_waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await stop_waiter
             await self.stop()

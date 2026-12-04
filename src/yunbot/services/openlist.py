@@ -53,6 +53,7 @@ from yunbot.models import (
     TaskRecord,
     TempDiskFullError,
     YunBotError,
+    await_cleanup_uninterruptibly,
     normalize_posix_path,
     read_bounded_json,
     redact_sensitive_text,
@@ -1300,11 +1301,16 @@ class OpenListClient:
                         redact_sensitive_text(str(exc)),
                     )
 
-                await self._storage.update_task_fields(
-                    task_id,
-                    openlist_share_id=None,
-                    openlist_share_expires_at=None,
+                await await_cleanup_uninterruptibly(
+                    self._storage.update_task_fields(
+                        task_id,
+                        openlist_share_id=None,
+                        openlist_share_expires_at=None,
+                    )
                 )
+                cur_task = asyncio.current_task()
+                if cur_task is not None and cur_task.cancelling() > 0:
+                    await asyncio.sleep(0)
 
             expires_at = cur_now + (snap.openlist_share_ttl_hours * 3600)
             expires_rfc3339 = datetime.fromtimestamp(expires_at, tz=UTC).strftime(
@@ -1344,7 +1350,7 @@ class OpenListClient:
                 )
             except BaseException:
                 try:
-                    await self.revoke_share(new_id)
+                    await await_cleanup_uninterruptibly(self.revoke_share(new_id))
                 except Exception as revoke_exc:
                     logger.warning(
                         "Compensating revoke_share failed after DB error for task %s: %s",
@@ -1405,12 +1411,13 @@ class OpenListClient:
         if bool(get_env.data.get("is_dir", False)):
             raise OpenListUnavailableError("Target OpenList path is a directory, not a media file")
 
+        display_name = str(get_env.data.get("name") or "").strip() or file_posix.name
         size = max(0, int(get_env.data.get("size") or 0))
         raw_url = str(get_env.data.get("raw_url") or "").strip()
 
         # 2. Pre-check Telegram upload byte cap, temp quota, and real free disk space.
         if size > TG_UPLOAD_SAFE_LIMIT_BYTES:
-            raise FileTooLargeForTelegramError(dest_path.name)
+            raise FileTooLargeForTelegramError(display_name)
 
         other_temp_bytes = (
             max(0, int(current_temp_bytes_getter())) if current_temp_bytes_getter is not None else 0
@@ -1533,7 +1540,7 @@ class OpenListClient:
                         if raw_cl.isdigit():
                             cl = int(raw_cl)
                             if cl > TG_UPLOAD_SAFE_LIMIT_BYTES:
-                                raise FileTooLargeForTelegramError(dest_path.name)
+                                raise FileTooLargeForTelegramError(display_name)
                             live_max_temp = self._settings_getter().max_temp_disk_mb * 1024 * 1024
                             if (other_temp_bytes + cl) > live_max_temp:
                                 raise TempDiskFullError(
@@ -1553,7 +1560,7 @@ class OpenListClient:
                                     continue
                                 written += len(chunk)
                                 if written > TG_UPLOAD_SAFE_LIMIT_BYTES:
-                                    raise FileTooLargeForTelegramError(dest_path.name)
+                                    raise FileTooLargeForTelegramError(display_name)
                                 live_max_temp = (
                                     self._settings_getter().max_temp_disk_mb * 1024 * 1024
                                 )

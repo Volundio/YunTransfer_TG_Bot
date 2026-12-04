@@ -33,17 +33,8 @@ class _ExactSecretRedactingFilter(RedactingLogFilter):
                 masked = masked.replace(secret, "[REDACTED]")
         return masked
 
-    def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            rendered = record.getMessage()
-            record.msg = self._mask_exact(rendered)
-            record.args = ()
-            if record.exc_text:
-                record.exc_text = self._mask_exact(record.exc_text)
-        except Exception:
-            record.msg = "[LOG_REDACTION_ERROR]"
-            record.args = ()
-        return True
+    def _redact(self, text: str) -> str:
+        return self._mask_exact(text)
 
 
 def configure_logging(

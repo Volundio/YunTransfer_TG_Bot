@@ -105,6 +105,14 @@ _DELETE_SYNC_LIMIT_ERRNOS: frozenset[int] = frozenset({11, 12, 130, 31024})
 
 _FALLBACK_SHARE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
 _FALLBACK_PWD_RE = re.compile(r"^[A-Za-z0-9]{4}$")
+_SEKEY_PARAM_RE = re.compile(r"(?i)(sekey=)[^&\s\"']+")
+
+
+def _redact_baidu_error(text: str) -> str:
+    if not text:
+        return ""
+    return _SEKEY_PARAM_RE.sub(r"\1[REDACTED]", redact_sensitive_text(text))
+
 
 BAIDU_SPEC = ProviderSpec(
     provider_id="baidu",
@@ -362,16 +370,20 @@ class BaiduProvider:
         # Verify via uinfo if an imported credential lacks account_binding_id
         uinfo = await self._xpan_request("GET", _NAS_URL, params={"method": "uinfo"})
         binding_id, extra_dict = self._extract_uinfo_binding(uinfo)
-        latest = await self._credential_store.get_credential(BAIDU_SPEC.provider_id) or cred
-        updated = ProviderCredentialRecord(
-            provider=BAIDU_SPEC.provider_id,
-            access_token=latest.access_token,
-            refresh_token=latest.refresh_token,
-            account_binding_id=binding_id,
-            extra_json=json.dumps(extra_dict, ensure_ascii=False),
-            updated_at=time.time(),
-        )
-        await self._credential_store.upsert_credential(updated)
+        async with self._refresh_lock:
+            latest = await self._credential_store.get_credential(BAIDU_SPEC.provider_id) or cred
+            latest_binding = latest.account_binding_id.strip()
+            if latest_binding.startswith("baidu:") and len(latest_binding) > len("baidu:"):
+                return latest_binding
+            updated = ProviderCredentialRecord(
+                provider=BAIDU_SPEC.provider_id,
+                access_token=latest.access_token,
+                refresh_token=latest.refresh_token,
+                account_binding_id=binding_id,
+                extra_json=json.dumps(extra_dict, ensure_ascii=False),
+                updated_at=time.time(),
+            )
+            await self._credential_store.upsert_credential(updated)
         return binding_id
 
     async def save_secret_credentials(self, fields: Mapping[str, str]) -> ProviderAccountStatus:
@@ -424,7 +436,8 @@ class BaiduProvider:
             extra_json=json.dumps(extra_dict, ensure_ascii=False),
             updated_at=now,
         )
-        await self._credential_store.upsert_credential(record)
+        async with self._refresh_lock:
+            await self._credential_store.upsert_credential(record)
 
         label = (
             str(extra_dict.get("netdisk_name") or "").strip()
@@ -463,13 +476,19 @@ class BaiduProvider:
         # Shared application ClientSession is owned and closed by app.py.
         return None
 
-    async def prepare_task_dir(self, task_dir_path: str) -> str:
+    async def prepare_task_dir(
+        self,
+        task_dir_path: str,
+        *,
+        expected_binding_id: str | None = None,
+    ) -> str:
         norm_path = validate_save_path(task_dir_path)
         payload = await self._xpan_request(
             "POST",
             _FILE_URL,
             params={"method": "create"},
             data={"path": norm_path, "isdir": "1", "rtype": "0"},
+            expected_binding_id=expected_binding_id,
         )
         errno = _parse_errno(payload)
         if errno in (0, -8):
@@ -500,7 +519,12 @@ class BaiduProvider:
             raise YunBotError(ErrorCode.INVALID_LINK)
         surl = _normalize_surl(raw_surl, share.url)
 
-        sekey = await self._verify_share(surl, share.code or "")
+        binding_id = await self.get_current_binding_id()
+        sekey = await self._verify_share(
+            surl,
+            share.code or "",
+            expected_binding_id=binding_id,
+        )
 
         target_dir_prepared = False
         succeeded_count = 0
@@ -513,7 +537,7 @@ class BaiduProvider:
         share_title = f"百度分享_{surl}"
 
         try:
-            await self.prepare_task_dir(norm_target_dir)
+            await self.prepare_task_dir(norm_target_dir, expected_binding_id=binding_id)
             target_dir_prepared = True
 
             page = 1
@@ -540,6 +564,7 @@ class BaiduProvider:
                         "num": share_page_size,
                         "sekey": sekey,
                     },
+                    expected_binding_id=binding_id,
                 )
                 list_errno = _parse_errno(list_payload)
                 if list_errno != 0:
@@ -607,12 +632,13 @@ class BaiduProvider:
                             sekey=sekey,
                             collect_items=collect_items,
                             on_items_batch=on_items_batch,
+                            expected_binding_id=binding_id,
                         )
                     except (TimeoutError, aiohttp.ClientError) as exc:
                         logger.warning(
                             "Baidu transfer batch uncertain due to network/timeout (task=%s): %s",
                             task_id,
-                            redact_sensitive_text(str(exc)),
+                            _redact_baidu_error(str(exc)),
                         )
                         uncertain = True
                         failed_count += len(batch) + (len(page_items) - page_consumed)
@@ -667,13 +693,16 @@ class BaiduProvider:
 
         except YunBotError:
             if target_dir_prepared and not collect_items and succeeded_count == 0 and not uncertain:
-                await self._best_effort_delete_dir(norm_target_dir)
+                await self._best_effort_delete_dir(norm_target_dir, expected_binding_id=binding_id)
             raise
         except (TimeoutError, aiohttp.ClientError) as exc:
             # Pre-batch HTTP timeout/network failure (during prepare_task_dir or share?method=list)
             if succeeded_count == 0 and not uncertain:
                 if target_dir_prepared and not collect_items:
-                    await self._best_effort_delete_dir(norm_target_dir)
+                    await self._best_effort_delete_dir(
+                        norm_target_dir,
+                        expected_binding_id=binding_id,
+                    )
                 raise YunBotError(
                     ErrorCode.INTERNAL_ERROR,
                     format_error_message(ErrorCode.INTERNAL_ERROR, task_id=task_id),
@@ -686,7 +715,7 @@ class BaiduProvider:
             )
 
         if target_dir_prepared and not collect_items and succeeded_count == 0 and not uncertain:
-            await self._best_effort_delete_dir(norm_target_dir)
+            await self._best_effort_delete_dir(norm_target_dir, expected_binding_id=binding_id)
 
         if truncated_by_limit and outcome_error_code is None:
             outcome_error_code = ErrorCode.ENUM_LIMIT_EXCEEDED
@@ -808,7 +837,7 @@ class BaiduProvider:
             except (TimeoutError, aiohttp.ClientError, YunBotError) as exc:
                 logger.warning(
                     "Baidu filemetas batch failed during delete_items: %s",
-                    redact_sensitive_text(str(exc)),
+                    _redact_baidu_error(str(exc)),
                 )
                 failed_items.extend(rec for rec, _, _ in meta_batch)
                 continue
@@ -881,12 +910,19 @@ class BaiduProvider:
     # Internal Helpers
     # ==========================================================================
 
-    async def _verify_share(self, surl: str, pwd: str) -> str:
+    async def _verify_share(
+        self,
+        surl: str,
+        pwd: str,
+        *,
+        expected_binding_id: str | None = None,
+    ) -> str:
         payload = await self._xpan_request(
             "POST",
             _SHARE_URL,
             params={"method": "verify", "surl": surl},
             data={"pwd": pwd.strip()},
+            expected_binding_id=expected_binding_id,
         )
         errno = _parse_errno(payload)
         if errno != 0:
@@ -906,6 +942,7 @@ class BaiduProvider:
         sekey: str,
         collect_items: bool,
         on_items_batch: ItemsBatchCallback | None,
+        expected_binding_id: str | None = None,
     ) -> tuple[int, int, bool, ErrorCode | None]:
         """Execute one transfer batch (FORBIDDEN to pass `ondup`) and resolve -n items."""
         fsidlist_json = json.dumps([int(item.fs_id) for item in batch])
@@ -922,6 +959,7 @@ class BaiduProvider:
                 "fsidlist": fsidlist_json,
                 "path": target_dir,
             },
+            expected_binding_id=expected_binding_id,
         )
         errno = _parse_errno(payload)
         if errno != 0:
@@ -944,13 +982,14 @@ class BaiduProvider:
             matched_entries, all_matched = await self._resolve_transferred_entries(
                 target_dir=target_dir,
                 expected_to_paths=expected_to_paths,
+                expected_binding_id=expected_binding_id,
             )
-        except ApiResponseTooLargeError:
+        except (ApiResponseTooLargeError, BindingMismatchError):
             raise
         except Exception as exc:
             logger.warning(
                 "Baidu -n file?method=list failed after transfer succeeded: %s",
-                redact_sensitive_text(str(exc)),
+                _redact_baidu_error(str(exc)),
             )
             return (
                 0,
@@ -985,10 +1024,19 @@ class BaiduProvider:
         raw_list = extra.get("list") if isinstance(extra, Mapping) else None
 
         if not isinstance(raw_list, list) or len(raw_list) == 0:
-            derived = [
-                validate_direct_item_path(f"{target_dir}/{item.name}", target_dir) for item in batch
-            ]
-            return derived, 0, None
+            derived: list[str] = []
+            for item in batch:
+                try:
+                    derived.append(
+                        validate_direct_item_path(f"{target_dir}/{item.name}", target_dir)
+                    )
+                except ValueError:
+                    continue
+            failed_derived = max(0, len(batch) - len(derived))
+            err_derived: ErrorCode | None = None
+            if failed_derived > 0:
+                err_derived = ErrorCode.TRANSFER_PARTIAL if derived else ErrorCode.INTERNAL_ERROR
+            return derived, failed_derived, err_derived
 
         valid_paths: list[str] = []
         first_item_err: ErrorCode | None = None
@@ -996,9 +1044,13 @@ class BaiduProvider:
             if isinstance(entry, Mapping):
                 to_val = entry.get("to")
                 if isinstance(to_val, str) and to_val.strip():
-                    norm_to = validate_direct_item_path(to_val, target_dir)
-                    valid_paths.append(norm_to)
-                    continue
+                    try:
+                        norm_to = validate_direct_item_path(to_val, target_dir)
+                    except ValueError:
+                        pass
+                    else:
+                        valid_paths.append(norm_to)
+                        continue
                 raw_item_errno = entry.get("errno")
                 if isinstance(raw_item_errno, int) and not isinstance(raw_item_errno, bool):
                     if raw_item_errno in _QUOTA_ERRNOS and first_item_err is None:
@@ -1014,6 +1066,7 @@ class BaiduProvider:
         *,
         target_dir: str,
         expected_to_paths: Sequence[str],
+        expected_binding_id: str | None = None,
     ) -> tuple[list[TransferredEntry], bool]:
         remaining: set[str] = set(expected_to_paths)
         matched_by_path: dict[str, TransferredEntry] = {}
@@ -1037,6 +1090,7 @@ class BaiduProvider:
                     "start": start,
                     "limit": list_page_size,
                 },
+                expected_binding_id=expected_binding_id,
             )
             errno = _parse_errno(list_payload)
             if errno != 0:
@@ -1121,27 +1175,17 @@ class BaiduProvider:
         except (TimeoutError, aiohttp.ClientError, YunBotError) as exc:
             logger.warning(
                 "Baidu filemanager delete batch failed: %s",
-                redact_sensitive_text(str(exc)),
+                _redact_baidu_error(str(exc)),
             )
             failed_items.extend(rec for rec, _ in del_batch)
             return
 
         top_errno = _parse_errno(payload)
-        raw_info = payload.get("info")
-        info_by_path: dict[str, int] = {}
-        if isinstance(raw_info, list):
-            for entry in raw_info:
-                if isinstance(entry, Mapping):
-                    raw_p = entry.get("path")
-                    raw_e = entry.get("errno")
-                    if isinstance(raw_p, str) and raw_p.strip() and raw_e is not None:
-                        try:
-                            norm_p = normalize_posix_path(raw_p, allow_root=False)
-                            info_by_path[norm_p] = int(raw_e)
-                        except (TypeError, ValueError):
-                            continue
+        info_by_path = self._extract_delete_info_by_path(payload)
+        did_async_fallback = False
 
         if not info_by_path and top_errno in _DELETE_SYNC_LIMIT_ERRNOS:
+            did_async_fallback = True
             try:
                 payload = await self._xpan_request(
                     "POST",
@@ -1151,14 +1195,19 @@ class BaiduProvider:
                     expected_binding_id=expected_binding_id,
                 )
                 top_errno = _parse_errno(payload)
+                info_by_path = self._extract_delete_info_by_path(payload)
             except (ProviderAuthInvalidError, BindingMismatchError, ApiResponseTooLargeError):
                 raise
             except (TimeoutError, aiohttp.ClientError, YunBotError) as exc:
                 logger.warning(
                     "Baidu filemanager async=1 delete fallback failed: %s",
-                    redact_sensitive_text(str(exc)),
+                    _redact_baidu_error(str(exc)),
                 )
                 failed_items.extend(rec for rec, _ in del_batch)
+                return
+            if self._is_filemanager_delete_ok(payload):
+                for rec, _ in del_batch:
+                    _mark_deleted(rec.item_id)
                 return
 
         if info_by_path:
@@ -1172,7 +1221,7 @@ class BaiduProvider:
                         failed_items.append(rec)
                 elif item_errno in _DELETE_IDEMPOTENT_ERRNOS:
                     _mark_deleted(rec.item_id)
-                elif item_errno in _DELETE_SYNC_LIMIT_ERRNOS:
+                elif item_errno in _DELETE_SYNC_LIMIT_ERRNOS and not did_async_fallback:
                     sync_retry_subset.append((rec, norm_path))
                 else:
                     failed_items.append(rec)
@@ -1216,7 +1265,7 @@ class BaiduProvider:
             logger.warning(
                 "Best-effort cleanup of empty Baidu task directory %s failed: %s",
                 norm_dir,
-                redact_sensitive_text(str(exc)),
+                _redact_baidu_error(str(exc)),
             )
 
     async def _xpan_request(
@@ -1231,11 +1280,10 @@ class BaiduProvider:
         cred = await self._credential_store.get_credential(BAIDU_SPEC.provider_id)
         if cred is None or not cred.access_token.strip():
             raise ProviderAuthInvalidError(BAIDU_SPEC.display_name)
-        if (
-            expected_binding_id is not None
-            and cred.account_binding_id.strip() != expected_binding_id
-        ):
+        stored_binding = cred.account_binding_id.strip()
+        if expected_binding_id is not None and stored_binding != expected_binding_id:
             raise BindingMismatchError()
+        effective_binding = expected_binding_id or (stored_binding or None)
 
         used_token = cred.access_token.strip()
         req_params = dict(params)
@@ -1248,11 +1296,11 @@ class BaiduProvider:
 
         refreshed = await self._refresh_access_token(
             failed_access_token=used_token,
-            expected_binding_id=expected_binding_id,
+            expected_binding_id=effective_binding,
         )
         if (
-            expected_binding_id is not None
-            and refreshed.account_binding_id.strip() != expected_binding_id
+            effective_binding is not None
+            and refreshed.account_binding_id.strip() != effective_binding
         ):
             raise BindingMismatchError()
         retry_params = dict(params)
@@ -1331,6 +1379,13 @@ class BaiduProvider:
                 and latest.account_binding_id.strip() != binding_id
             ):
                 raise BindingMismatchError()
+            if (
+                latest is not None
+                and latest.account_binding_id.strip() == binding_id
+                and latest.access_token.strip()
+                and latest.access_token.strip() != failed_access_token
+            ):
+                return latest
 
             updated = ProviderCredentialRecord(
                 provider=BAIDU_SPEC.provider_id,
@@ -1400,6 +1455,13 @@ class BaiduProvider:
             try:
                 payload = await read_bounded_json(resp, max_bytes=max_json)
             except json.JSONDecodeError as exc:
+                if resp.status >= 500:
+                    raise aiohttp.ClientResponseError(
+                        resp.request_info,
+                        resp.history,
+                        status=resp.status,
+                        message="Baidu xpan 5xx error",
+                    ) from exc
                 raise YunBotError(
                     ErrorCode.INTERNAL_ERROR,
                     f"百度网盘接口响应无法解析 (HTTP {resp.status})",
@@ -1478,6 +1540,23 @@ class BaiduProvider:
             name=name,
             is_dir=_as_bool_isdir(raw_item.get("isdir", 0)),
         )
+
+    @staticmethod
+    def _extract_delete_info_by_path(payload: Mapping[str, Any]) -> dict[str, int]:
+        raw_info = payload.get("info")
+        info_by_path: dict[str, int] = {}
+        if isinstance(raw_info, list):
+            for entry in raw_info:
+                if isinstance(entry, Mapping):
+                    raw_p = entry.get("path")
+                    raw_e = entry.get("errno")
+                    if isinstance(raw_p, str) and raw_p.strip() and raw_e is not None:
+                        try:
+                            norm_p = normalize_posix_path(raw_p, allow_root=False)
+                            info_by_path[norm_p] = int(raw_e)
+                        except (TypeError, ValueError):
+                            continue
+        return info_by_path
 
     @staticmethod
     def _is_filemanager_delete_ok(payload: Mapping[str, Any]) -> bool:

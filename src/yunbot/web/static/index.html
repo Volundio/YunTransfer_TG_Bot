@@ -161,6 +161,13 @@
       }[c]));
     }
 
+    function safeHttpUrl(v) {
+      try {
+        const u = new URL(String(v || "").trim());
+        return (u.protocol === "https:" || u.protocol === "http:") ? u.href : "";
+      } catch (_) { return ""; }
+    }
+
     function fmtTime(ts) {
       if (!ts) return "-";
       try { return new Date(ts * 1000).toLocaleString("zh-CN", { hour12: false }); }
@@ -442,6 +449,7 @@
 
         let modeSections = "";
         if (modes.includes("oauth_code")) {
+          const safeOauthUrl = safeHttpUrl(p.oauth_authorize_url);
           const cfgInputs = (p.oauth_config_fields || []).map((f) => `
             <div class="field">
               <label>${esc(f.label)} <span class="badge-ro">${esc(f.key)}</span>
@@ -457,7 +465,7 @@
               ${cfgInputs ? `<div class="grid" style="margin-top:8px">${cfgInputs}</div>` : ""}
               <div class="row" style="margin-top:10px">
                 ${cfgInputs ? `<button type="button" class="btn btn-ghost btn-sm" data-act="save-oauth-cfg" data-pid="${esc(pid)}">保存应用参数并刷新授权链接</button>` : ""}
-                ${p.oauth_authorize_url ? `<a class="btn btn-ghost btn-sm" href="${esc(p.oauth_authorize_url)}" target="_blank" rel="noopener noreferrer">打开官方授权页获取授权码 ↗</a>` : `<span class="hint">先保存 Client ID 后生成授权页链接</span>`}
+                ${safeOauthUrl ? `<a class="btn btn-ghost btn-sm" href="${esc(safeOauthUrl)}" target="_blank" rel="noopener noreferrer">打开官方授权页获取授权码 ↗</a>` : `<span class="hint">先保存 Client ID 后生成授权页链接</span>`}
               </div>
               <div class="row" style="margin-top:10px">
                 <input type="text" id="oauth-code-${esc(pid)}" placeholder="粘贴官方回调返回的授权码 code" style="max-width:380px">
@@ -468,6 +476,7 @@
 
         if (modes.includes("interactive_flow")) {
           const flow = state.authFlows[pid];
+          const safeVerifyUri = flow ? safeHttpUrl(flow.verification_uri) : "";
           modeSections += `
             <div class="subbox">
               <strong>📱 设备码交互授权 (Device Flow)</strong>
@@ -480,9 +489,9 @@
               </div>
               ${flow ? `
                 <div class="alert alert-warn" style="margin-top:10px;margin-bottom:0">
-                  请打开验证链接：<a href="${esc(flow.verification_uri)}" target="_blank" rel="noopener noreferrer"><b>${esc(flow.verification_uri)}</b></a><br>
+                  请打开验证链接：${safeVerifyUri ? `<a href="${esc(safeVerifyUri)}" target="_blank" rel="noopener noreferrer"><b>${esc(safeVerifyUri)}</b></a>` : `<span class="mono">${esc(flow.verification_uri)}</span>`}<br>
                   输入设备验证码：<code class="badge-ro" style="font-size:15px;font-weight:700">${esc(flow.user_code)}</code>
-                  <span class="hint">（状态：${esc(flow.statusText || "等待扫码确认中...")}）</span>
+                  <span class="hint" id="flow-status-${esc(pid)}">（状态：${esc(flow.statusText || "等待扫码确认中...")}）</span>
                 </div>` : ""}
             </div>`;
         }
@@ -559,7 +568,9 @@
         } else if (res.status === "pending") {
           if (flow) {
             flow.statusText = res.message || "等待用户在浏览器完成确认...";
-            renderProvidersTab();
+            const stEl = document.getElementById("flow-status-" + pid);
+            if (stEl) stEl.textContent = "（状态：" + flow.statusText + "）";
+            else renderProvidersTab();
             schedulePollFlow(pid, flow.interval || 5);
           }
         } else {

@@ -50,33 +50,69 @@ def _hash_ascii_token(raw_token: str) -> str | None:
 
 
 def normalize_web_origin(web_origin: str, fallback_base_url: str = "") -> str:
-    """Derive canonical `scheme://host[:port]` origin string."""
-    candidate = (web_origin or "").strip().rstrip("/")
-    if candidate:
-        return candidate
-    raw_base = (fallback_base_url or "").strip()
-    if not raw_base:
+    """Derive canonical RFC 6454 `scheme://host[:non_default_port]` origin string."""
+    raw_target = (web_origin or "").strip() or (fallback_base_url or "").strip()
+    if not raw_target:
         raise ValueError("web_origin or web_base_url must be non-empty")
-    parsed = urlparse(raw_base)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"Invalid web_base_url for origin derivation: {raw_base!r}")
-    return f"{parsed.scheme.lower()}://{parsed.netloc}"
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_target):
+        raise ValueError(f"Invalid whitespace or control char in web_origin: {raw_target!r}")
+    parsed = urlparse(raw_target)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname or not parsed.netloc:
+        raise ValueError(f"Invalid web_base_url for origin derivation: {raw_target!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("web_origin must not include userinfo credentials")
+    if parsed.netloc.endswith(":"):
+        raise ValueError("web_origin has an empty port")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in web_origin: {raw_target!r}") from exc
+    if port == 0:
+        raise ValueError("web_origin port must not be 0")
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        raise ValueError(f"web_origin must be a root origin URL: {raw_target!r}")
+
+    host = parsed.hostname.lower()
+    host_part = f"[{host}]" if ":" in host else host
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{host_part}"
+    return f"{scheme}://{host_part}:{port}"
 
 
 def _parse_ip(raw_ip: str | None) -> IPAddress | None:
-    """Parse an IPv4 or IPv6 literal, normalizing IPv4-mapped IPv6 addresses."""
+    """Parse an IPv4 or IPv6 literal (with optional `:port`), normalizing IPv4-mapped IPv6."""
     if not raw_ip or not isinstance(raw_ip, str):
         return None
     token = raw_ip.strip()
     if not token:
         return None
-    if token.startswith("[") and token.endswith("]"):
-        token = token[1:-1].strip()
+
+    expect_ipv4_only = False
+    if token.startswith("["):
+        if token.endswith("]"):
+            token = token[1:-1].strip()
+        elif "]:" in token:
+            bracket_host, port_str = token[1:].rsplit("]:", 1)
+            if not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+                return None
+            token = bracket_host.strip()
+        else:
+            return None
+    elif token.count(":") == 1:
+        host_part, port_str = token.split(":", 1)
+        if not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+            return None
+        token = host_part.strip()
+        expect_ipv4_only = True
+
     if "%" in token:
         token = token.split("%", 1)[0]
     try:
         addr = ipaddress.ip_address(token)
     except ValueError:
+        return None
+    if expect_ipv4_only and not isinstance(addr, ipaddress.IPv4Address):
         return None
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         return addr.ipv4_mapped
@@ -135,7 +171,7 @@ def extract_client_ip(
     for raw_part in reversed(parts):
         candidate = _parse_ip(raw_part)
         if candidate is None:
-            continue
+            break
         if not _ip_in_networks(candidate, trusted_networks):
             return str(candidate)
 

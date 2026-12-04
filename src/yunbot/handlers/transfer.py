@@ -369,7 +369,7 @@ async def _call_save_password_prompt(
     *,
     chat_id: int,
     user_id: int,
-    prompt_message_id: int,
+    prompt_message_id: int | None,
     share: ShareLinkInfo | RecognizedShareUrl | None = None,
     no_subdir: bool | None = None,
 ) -> None:
@@ -507,6 +507,10 @@ def _render_help_text(registry: ProviderRegistry) -> str:
     return "\n".join(lines)
 
 
+async def _sleep_retry_after(err: TelegramRetryAfter) -> None:
+    await asyncio.sleep(min(max(float(err.retry_after), 0.1), 5.0))
+
+
 async def _safe_edit_message(
     message: types.Message,
     text: str,
@@ -517,7 +521,8 @@ async def _safe_edit_message(
     chunks = chunk_telegram_text(text, max_chars=TG_MESSAGE_CHUNK_CHARS)
     primary = chunks[0] if chunks else text[:TG_MESSAGE_CHUNK_CHARS]
     resolved_bot = message.bot or bot
-    try:
+
+    async def _do_edit() -> None:
         if message.bot is not None:
             await message.edit_text(
                 primary,
@@ -532,11 +537,31 @@ async def _safe_edit_message(
                 reply_markup=reply_markup,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
-    except TelegramBadRequest as exc:
-        lowered = str(exc).lower()
-        if "message is not modified" in lowered or "message to edit not found" in lowered:
+
+    for attempt in range(2):
+        try:
+            await _do_edit()
             return
-        raise
+        except TelegramRetryAfter as err:
+            if attempt == 0:
+                await _sleep_retry_after(err)
+                continue
+            LOGGER.warning(
+                "Telegram message edit rate-limited after retry: %s",
+                redact_sensitive_text(str(err)),
+            )
+            return
+        except TelegramBadRequest as exc:
+            lowered = str(exc).lower()
+            if (
+                "message is not modified" not in lowered
+                and "message to edit not found" not in lowered
+            ):
+                LOGGER.warning(
+                    "Telegram message edit rejected: %s",
+                    redact_sensitive_text(str(exc)),
+                )
+            return
 
 
 async def _safe_edit_callback_panel(
@@ -549,7 +574,8 @@ async def _safe_edit_callback_panel(
         return
     chunks = chunk_telegram_text(text, max_chars=TG_MESSAGE_CHUNK_CHARS)
     primary = chunks[0] if chunks else text[:TG_MESSAGE_CHUNK_CHARS]
-    try:
+
+    async def _do_edit() -> None:
         if isinstance(msg, types.Message) and msg.bot is not None:
             await msg.edit_text(
                 primary,
@@ -564,18 +590,39 @@ async def _safe_edit_callback_panel(
                 reply_markup=reply_markup,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
-    except TelegramBadRequest as exc:
-        lowered = str(exc).lower()
-        if "message is not modified" in lowered or "message to edit not found" in lowered:
+
+    for attempt in range(2):
+        try:
+            await _do_edit()
             return
-        raise
+        except TelegramRetryAfter as err:
+            if attempt == 0:
+                await _sleep_retry_after(err)
+                continue
+            LOGGER.warning(
+                "Telegram callback panel edit rate-limited after retry: %s",
+                redact_sensitive_text(str(err)),
+            )
+            return
+        except TelegramBadRequest as exc:
+            lowered = str(exc).lower()
+            if (
+                "message is not modified" not in lowered
+                and "message to edit not found" not in lowered
+            ):
+                LOGGER.warning(
+                    "Telegram callback panel edit rejected: %s",
+                    redact_sensitive_text(str(exc)),
+                )
+            return
 
 
 async def _clear_callback_markup(callback: types.CallbackQuery) -> None:
     msg = callback.message
     if msg is None:
         return
-    try:
+
+    async def _do_clear() -> None:
         if isinstance(msg, types.Message) and msg.bot is not None:
             await msg.edit_reply_markup(reply_markup=None)
         elif callback.bot is not None:
@@ -584,11 +631,31 @@ async def _clear_callback_markup(callback: types.CallbackQuery) -> None:
                 message_id=msg.message_id,
                 reply_markup=None,
             )
-    except TelegramBadRequest as exc:
-        lowered = str(exc).lower()
-        if "message is not modified" in lowered or "message to edit not found" in lowered:
+
+    for attempt in range(2):
+        try:
+            await _do_clear()
             return
-        raise
+        except TelegramRetryAfter as err:
+            if attempt == 0:
+                await _sleep_retry_after(err)
+                continue
+            LOGGER.warning(
+                "Telegram callback markup clear rate-limited after retry: %s",
+                redact_sensitive_text(str(err)),
+            )
+            return
+        except TelegramBadRequest as exc:
+            lowered = str(exc).lower()
+            if (
+                "message is not modified" not in lowered
+                and "message to edit not found" not in lowered
+            ):
+                LOGGER.warning(
+                    "Telegram callback markup clear rejected: %s",
+                    redact_sensitive_text(str(exc)),
+                )
+            return
 
 
 def _serialize_markup_fingerprint(markup: InlineKeyboardMarkup | None) -> str:
@@ -672,31 +739,52 @@ class TelegramPanelSynchronizer:
         if self._last_fingerprint.get(task.task_id) == fp:
             return False
 
-        self._prune_cache_if_needed()
-        self._last_edit_at[task.task_id] = now
-        self._last_fingerprint[task.task_id] = fp
-
-        try:
-            await self._bot.edit_message_text(
-                chat_id=task.chat_id,
-                message_id=task.panel_message_id,
-                text=rendered_text,
-                reply_markup=kb,
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
-        except TelegramBadRequest as exc:
-            lowered = str(exc).lower()
-            if "message is not modified" in lowered or "message to edit not found" in lowered:
+        for attempt in range(2):
+            try:
+                await self._bot.edit_message_text(
+                    chat_id=task.chat_id,
+                    message_id=task.panel_message_id,
+                    text=rendered_text,
+                    reply_markup=kb,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+                break
+            except TelegramRetryAfter as err:
+                if not force:
+                    return False
+                if attempt == 0:
+                    await _sleep_retry_after(err)
+                    continue
+                LOGGER.warning(
+                    "Telegram panel edit rate-limited after retry for task %s: %s",
+                    task.task_id,
+                    redact_sensitive_text(str(err)),
+                )
                 return False
-            LOGGER.warning(
-                "Telegram panel edit rejected for task %s: %s",
-                task.task_id,
-                redact_sensitive_text(str(exc)),
-            )
-            return False
+            except TelegramBadRequest as exc:
+                lowered = str(exc).lower()
+                if "message is not modified" in lowered:
+                    self._prune_cache_if_needed()
+                    self._last_fingerprint[task.task_id] = fp
+                    if task.status not in IN_FLIGHT_TASK_STATUSES:
+                        self._last_edit_at.pop(task.task_id, None)
+                    else:
+                        self._last_edit_at[task.task_id] = self._clock()
+                    return False
+                if "message to edit not found" not in lowered:
+                    LOGGER.warning(
+                        "Telegram panel edit rejected for task %s: %s",
+                        task.task_id,
+                        redact_sensitive_text(str(exc)),
+                    )
+                return False
 
+        self._prune_cache_if_needed()
+        self._last_fingerprint[task.task_id] = fp
         if task.status not in IN_FLIGHT_TASK_STATUSES:
             self._last_edit_at.pop(task.task_id, None)
+        else:
+            self._last_edit_at[task.task_id] = self._clock()
         return True
 
     async def on_progress(
@@ -738,23 +826,36 @@ class TelegramPanelSynchronizer:
         outcome_text = format_deletion_outcome_text(task, result, None, provider_name)
         chunks = chunk_telegram_text(outcome_text, max_chars=TG_MESSAGE_CHUNK_CHARS)
         primary = chunks[0] if chunks else outcome_text[:TG_MESSAGE_CHUNK_CHARS]
-        try:
-            await self._bot.edit_message_text(
-                chat_id=task.chat_id,
-                message_id=task.panel_message_id,
-                text=primary,
-                reply_markup=None,
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
-        except TelegramBadRequest as exc:
-            lowered = str(exc).lower()
-            if "message is not modified" in lowered or "message to edit not found" in lowered:
+        for attempt in range(2):
+            try:
+                await self._bot.edit_message_text(
+                    chat_id=task.chat_id,
+                    message_id=task.panel_message_id,
+                    text=primary,
+                    reply_markup=None,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
                 return
-            LOGGER.warning(
-                "Telegram panel delete update failed for task %s: %s",
-                task.task_id,
-                redact_sensitive_text(str(exc)),
-            )
+            except TelegramRetryAfter as err:
+                if attempt == 0:
+                    await _sleep_retry_after(err)
+                    continue
+                LOGGER.warning(
+                    "Telegram panel delete update rate-limited for task %s: %s",
+                    task.task_id,
+                    redact_sensitive_text(str(err)),
+                )
+                return
+            except TelegramBadRequest as exc:
+                lowered = str(exc).lower()
+                if "message is not modified" in lowered or "message to edit not found" in lowered:
+                    return
+                LOGGER.warning(
+                    "Telegram panel delete update failed for task %s: %s",
+                    task.task_id,
+                    redact_sensitive_text(str(exc)),
+                )
+                return
 
     async def on_need_password(
         self,
@@ -789,23 +890,55 @@ class TelegramPanelSynchronizer:
                     reply_markup=None,
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
-            except TelegramBadRequest:
+            except (TelegramBadRequest, TelegramRetryAfter):
                 pass
 
-        sent_prompt = await self._bot.send_message(
-            chat_id=resolved_chat_id,
-            text=prompt_text,
-            reply_markup=ForceReply(selective=True),
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
-        await _call_save_password_prompt(
-            self._assembler,
-            chat_id=resolved_chat_id,
-            user_id=resolved_user_id,
-            prompt_message_id=sent_prompt.message_id,
-            share=share,
-        )
-        return sent_prompt.message_id
+        sent_prompt: types.Message | None = None
+        for attempt in range(2):
+            try:
+                sent_prompt = await self._bot.send_message(
+                    chat_id=resolved_chat_id,
+                    text=prompt_text,
+                    reply_markup=ForceReply(selective=True),
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+                break
+            except TelegramRetryAfter as err:
+                if attempt == 0:
+                    await _sleep_retry_after(err)
+                    continue
+                LOGGER.warning(
+                    "Password prompt send rate-limited after retry chat=%s: %s",
+                    resolved_chat_id,
+                    redact_sensitive_text(str(err)),
+                )
+            except Exception as exc:
+                LOGGER.warning(
+                    "Password prompt send failed chat=%s: %s",
+                    resolved_chat_id,
+                    redact_sensitive_text(str(exc)),
+                )
+                break
+
+        if sent_prompt is not None:
+            await _call_save_password_prompt(
+                self._assembler,
+                chat_id=resolved_chat_id,
+                user_id=resolved_user_id,
+                prompt_message_id=sent_prompt.message_id,
+                share=share,
+            )
+            return sent_prompt.message_id
+
+        if resolved_chat_id > 0:
+            await _call_save_password_prompt(
+                self._assembler,
+                chat_id=resolved_chat_id,
+                user_id=resolved_user_id,
+                prompt_message_id=None,
+                share=share,
+            )
+        return None
 
 
 def build_transfer_router(
@@ -985,23 +1118,22 @@ def build_transfer_router(
                 else format_error_message(ErrorCode.NEED_PASSWORD)
             )
             if is_group:
-                sent_prompt = await message.reply(
+                sent_prompt = await _reply_with_backoff(
+                    message,
                     prompt_text,
                     reply_markup=ForceReply(selective=True),
-                    link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
+                target_share = getattr(res, "share", None) or getattr(res, "pending_share", None)
                 await _call_save_password_prompt(
                     assembler,
                     chat_id=chat_id,
                     user_id=user_id,
                     prompt_message_id=sent_prompt.message_id,
-                    share=getattr(res, "share", None),
+                    share=target_share,
+                    no_subdir=getattr(res, "no_subdir", None),
                 )
             else:
-                await message.reply(
-                    prompt_text,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True),
-                )
+                await _reply_with_backoff(message, prompt_text)
             return
 
         if action in ("NEED_LINK", "WAIT_LINK", "AWAIT_LINK"):
@@ -1269,6 +1401,27 @@ def build_transfer_router(
             )
             return
 
+        if hasattr(access, "check_access"):
+            cb_msg = callback.message
+            cb_chat = getattr(cb_msg, "chat", None)
+            cb_chat_id = int(cb_chat.id) if cb_chat is not None else operator_id
+            cb_chat_type = str(cb_chat.type) if cb_chat is not None else "private"
+            allowed, deny_msg = await _invoke_check_access(
+                access,
+                user_id=operator_id,
+                chat_id=cb_chat_id,
+                chat_type=cb_chat_type,
+            )
+            if not allowed:
+                await callback.answer(
+                    (
+                        deny_msg
+                        or format_error_message(ErrorCode.ACCESS_DENIED, user_id=operator_id)
+                    )[:200],
+                    show_alert=True,
+                )
+                return
+
         provider_name = _resolve_provider_name(registry, task.provider)
 
         if parsed.action == PanelAction.SHARE:
@@ -1382,6 +1535,12 @@ def build_transfer_router(
             return
 
         if parsed.action == PanelAction.REMOVE_CANCEL:
+            if task.status in IN_FLIGHT_TASK_STATUSES:
+                await callback.answer(
+                    format_error_message(ErrorCode.TASK_BUSY),
+                    show_alert=True,
+                )
+                return
             await _safe_edit_callback_panel(
                 callback,
                 render_task_panel_text(task, provider_name),
@@ -1446,6 +1605,12 @@ def build_transfer_router(
             return
 
         if parsed.action == PanelAction.DONE:
+            if task.status in IN_FLIGHT_TASK_STATUSES:
+                await callback.answer(
+                    format_error_message(ErrorCode.TASK_BUSY),
+                    show_alert=True,
+                )
+                return
             update_fn = getattr(storage, "update_task_fields", None)
             if callable(update_fn):
                 await update_fn(task.task_id, panel_closed=True)

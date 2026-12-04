@@ -5,6 +5,7 @@ Strictly adheres to DEVELOPMENT.md §1.1.4, §5.10.2, and AGENTS.md §4.1, §5.1
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from collections.abc import Sequence
@@ -12,7 +13,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
 from aiogram import Bot, F, Router, types
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Filter
 from aiogram.types import InlineKeyboardMarkup, LinkPreviewOptions
 
@@ -301,7 +302,8 @@ async def _safe_edit_callback_message(
         return
     chunks = chunk_telegram_text(text, max_chars=TG_MESSAGE_CHUNK_CHARS)
     primary = chunks[0] if chunks else text[:TG_MESSAGE_CHUNK_CHARS]
-    try:
+
+    async def _do_edit() -> None:
         if isinstance(msg, types.Message) and msg.bot is not None:
             await msg.edit_text(
                 primary,
@@ -316,11 +318,31 @@ async def _safe_edit_callback_message(
                 reply_markup=reply_markup,
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
-    except TelegramBadRequest as exc:
-        lowered = str(exc).lower()
-        if "message is not modified" in lowered or "message to edit not found" in lowered:
+
+    for attempt in range(2):
+        try:
+            await _do_edit()
             return
-        raise
+        except TelegramRetryAfter as err:
+            if attempt == 0:
+                await asyncio.sleep(min(max(float(err.retry_after), 0.1), 5.0))
+                continue
+            LOGGER.warning(
+                "Telegram tasks callback edit rate-limited after retry: %s",
+                redact_sensitive_text(str(err)),
+            )
+            return
+        except TelegramBadRequest as exc:
+            lowered = str(exc).lower()
+            if (
+                "message is not modified" not in lowered
+                and "message to edit not found" not in lowered
+            ):
+                LOGGER.warning(
+                    "Telegram tasks callback edit rejected: %s",
+                    redact_sensitive_text(str(exc)),
+                )
+            return
 
 
 def build_tasks_router(
@@ -478,6 +500,27 @@ def build_tasks_router(
                 show_alert=True,
             )
             return
+
+        if hasattr(access, "check_access"):
+            cb_msg = callback.message
+            cb_chat = getattr(cb_msg, "chat", None)
+            cb_chat_id = int(cb_chat.id) if cb_chat is not None else operator_id
+            cb_chat_type = str(cb_chat.type) if cb_chat is not None else "private"
+            allowed, deny_msg = await _invoke_check_access(
+                access,
+                user_id=operator_id,
+                chat_id=cb_chat_id,
+                chat_type=cb_chat_type,
+            )
+            if not allowed:
+                await callback.answer(
+                    (
+                        deny_msg
+                        or format_error_message(ErrorCode.ACCESS_DENIED, user_id=operator_id)
+                    )[:200],
+                    show_alert=True,
+                )
+                return
 
         provider_name = _resolve_provider_name(registry, task.provider)
         owner_uid = task.user_id if is_admin else None

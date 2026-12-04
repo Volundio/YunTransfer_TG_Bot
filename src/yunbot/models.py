@@ -11,6 +11,8 @@ import logging
 import posixpath
 import re
 import secrets
+import sys
+import traceback
 from collections.abc import Coroutine
 from dataclasses import dataclass
 from enum import StrEnum
@@ -885,16 +887,21 @@ _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(#token=)[A-Za-z0-9_\-]+"), r"\1[REDACTED]"),
     (
         re.compile(
-            r"(?i)((?:access_token|refresh_token|client_secret|password|pwd|stoken|sign|token)=)[^&\s\"']+"
+            r"(?i)((?:access_token|refresh_token|client_secret|password|pass_code|passcode|pwd|sekey|stoken|sign|token)=)[^&\s\"']+"
         ),
         r"\1[REDACTED]",
     ),
     (re.compile(r"(?i)(Authorization\s*:\s*)[^\r\n,]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(Cookie\s*:\s*)[^\r\n]+"), r"\1[REDACTED]"),
-    (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b"), "[REDACTED_BOT_TOKEN]"),
     (
         re.compile(
-            r'(?i)("(?:access_token|refresh_token|client_secret|password|pwd|cookie|ott|pat|token)"\s*:\s*)"[^"]*"'
+            r"(?:(?<=/[Bb][Oo][Tt])|(?<![A-Za-z0-9_]))\d{6,12}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])"
+        ),
+        "[REDACTED_BOT_TOKEN]",
+    ),
+    (
+        re.compile(
+            r'(?i)("(?:access_token|refresh_token|client_secret|password|pass_code|passcode|pwd|sekey|cookie|ott|pat|token)"\s*:\s*)"[^"]*"'
         ),
         r'\1"[REDACTED]"',
     ),
@@ -912,18 +919,44 @@ def redact_sensitive_text(text: str) -> str:
 
 
 class RedactingLogFilter(logging.Filter):
-    """Logging filter ensuring secrets never leak via msg or formatted args."""
+    """Logging filter ensuring secrets never leak via msg, formatted args, or tracebacks."""
+
+    def _redact(self, text: str) -> str:
+        return redact_sensitive_text(text)
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             rendered = record.getMessage()
-            record.msg = redact_sensitive_text(rendered)
+            record.msg = self._redact(rendered)
             record.args = ()
-            if record.exc_text:
-                record.exc_text = redact_sensitive_text(record.exc_text)
+
+            exc_info = record.exc_info
+            if exc_info:
+                if isinstance(exc_info, BaseException):
+                    exc_tuple: tuple[Any, Any, Any] = (
+                        type(exc_info),
+                        exc_info,
+                        exc_info.__traceback__,
+                    )
+                elif isinstance(exc_info, tuple) and len(exc_info) == 3:
+                    exc_tuple = exc_info
+                else:
+                    exc_tuple = sys.exc_info()
+                if exc_tuple[0] is not None or exc_tuple[1] is not None:
+                    formatted_exc = "".join(traceback.format_exception(*exc_tuple)).rstrip("\r\n")
+                    record.exc_text = self._redact(formatted_exc)
+                record.exc_info = None
+            elif record.exc_text:
+                record.exc_text = self._redact(record.exc_text)
+
+            if record.stack_info:
+                record.stack_info = self._redact(record.stack_info)
         except Exception:
             record.msg = "[LOG_REDACTION_ERROR]"
             record.args = ()
+            record.exc_info = None
+            record.exc_text = None
+            record.stack_info = None
         return True
 
 

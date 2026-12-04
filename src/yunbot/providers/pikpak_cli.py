@@ -56,6 +56,7 @@ from yunbot.models import (
     TransferOutcome,
     TransferredEntry,
     YunBotError,
+    await_cleanup_uninterruptibly,
     format_error_message,
     redact_sensitive_text,
     validate_direct_item_path,
@@ -504,21 +505,21 @@ class _PikPakCliRunner:
             )
         except TimeoutError as exc:
             self._kill_process_group(proc)
-            await proc.wait()
+            await await_cleanup_uninterruptibly(proc.wait())
             raise _PikPakCliError(
                 f"pikpak command timed out after {effective_timeout}s",
                 timed_out=True,
             ) from exc
         except asyncio.CancelledError:
             self._kill_process_group(proc)
-            await proc.wait()
+            await await_cleanup_uninterruptibly(proc.wait())
             raise
         finally:
             self._active_procs.discard(proc)
 
         if out_truncated or err_truncated:
             self._kill_process_group(proc)
-            await proc.wait()
+            await await_cleanup_uninterruptibly(proc.wait())
             which = "stdout" if out_truncated else "stderr"
             raise _PikPakCliError(
                 f"pikpak CLI {which} exceeded CLI_MAX_OUTPUT_BYTES ({self._max_output_bytes})",
@@ -933,27 +934,32 @@ class PikPakCliProvider:
 
             try:
                 user_id, name, email = await self._fetch_auth_identity(pat_token=None)
+                binding_id = f"pikpak:{user_id}"
+                now = time.time()
+                record = ProviderCredentialRecord(
+                    provider="pikpak",
+                    access_token="",
+                    refresh_token="",
+                    account_binding_id=binding_id,
+                    extra_json=json.dumps(
+                        {"mode": "device", "user_id": user_id, "name": name, "email": email},
+                        ensure_ascii=False,
+                    ),
+                    updated_at=now,
+                )
+                await self._credential_store.upsert_credential(record)
             except YunBotError as exc:
                 self._pending_device = None
+                await await_cleanup_uninterruptibly(self._invalidate_stale_device_credential())
                 return InteractiveAuthPollResult(
                     status="error",
                     message=exc.user_message,
                 )
+            except BaseException:
+                self._pending_device = None
+                await await_cleanup_uninterruptibly(self._invalidate_stale_device_credential())
+                raise
 
-            binding_id = f"pikpak:{user_id}"
-            now = time.time()
-            record = ProviderCredentialRecord(
-                provider="pikpak",
-                access_token="",
-                refresh_token="",
-                account_binding_id=binding_id,
-                extra_json=json.dumps(
-                    {"mode": "device", "user_id": user_id, "name": name, "email": email},
-                    ensure_ascii=False,
-                ),
-                updated_at=now,
-            )
-            await self._credential_store.upsert_credential(record)
             self._pending_device = None
             account = ProviderAccountStatus(
                 provider_id="pikpak",
@@ -969,6 +975,15 @@ class PikPakCliProvider:
                 account=account,
                 message="授权成功",
             )
+
+    async def _invalidate_stale_device_credential(self) -> None:
+        existing = await self._credential_store.get_credential("pikpak")
+        if existing is None:
+            return
+        extra = _safe_json_dict(existing.extra_json)
+        mode = str(extra.get("mode") or ("pat" if existing.access_token else "device")).lower()
+        if mode == "device":
+            await self._credential_store.delete_credential("pikpak")
 
     async def cancel_interactive_auth(self) -> None:
         async with self._auth_lock:
@@ -1214,7 +1229,7 @@ class PikPakCliProvider:
                         continue
                     if str(raw.get("name") or "") == segment:
                         fid = str(raw.get("id") or "").strip()
-                        if fid:
+                        if fid and not fid.startswith("-"):
                             return fid
 
             next_token = str(data.get("next_page_token") or "").strip()
@@ -1254,10 +1269,16 @@ class PikPakCliProvider:
                 parent_id = found_id
                 continue
 
-            mkdir_args: list[str] = ["mkdir", seg]
-            if parent_id:
-                mkdir_args.extend(["-p", parent_id])
-            mkdir_args.extend(["-F", "json"])
+            if seg.startswith("-"):
+                mkdir_args: list[str] = ["mkdir"]
+                if parent_id:
+                    mkdir_args.extend(["-p", parent_id])
+                mkdir_args.extend(["-F", "json", "--", seg])
+            else:
+                mkdir_args = ["mkdir", seg]
+                if parent_id:
+                    mkdir_args.extend(["-p", parent_id])
+                mkdir_args.extend(["-F", "json"])
 
             created_id = ""
             try:
@@ -1661,7 +1682,10 @@ class PikPakCliProvider:
                 return
 
             if _is_task_failed(status_str, phase_str):
-                msg = redact_sensitive_text(str(data.get("message") or "PikPak 云端转存任务失败"))
+                msg = _mask_secrets(
+                    str(data.get("message") or "PikPak 云端转存任务失败"),
+                    (pat_token,) if pat_token else (),
+                )
                 raise _PikPakCliError(
                     msg,
                     service_code="TASK_ERROR",
@@ -1876,7 +1900,7 @@ class PikPakCliProvider:
         norm_target = validate_save_path(target_dir)
         share_id = self._extract_share_id(share)
         share_code = (share.code or "").strip() or None
-        pat_token = await self._get_cli_pat_token()
+        pat_token, active_binding = await self._get_verified_cli_pat_token(None)
 
         share_title, total_discovered, exceeded, expected_top_items = await self._inspect_share(
             share_id,
@@ -1895,6 +1919,7 @@ class PikPakCliProvider:
                 error_message=format_error_message(ErrorCode.ENUM_LIMIT_EXCEEDED),
             )
 
+        pat_token, _ = await self._get_verified_cli_pat_token(active_binding)
         folder_id = await self._ensure_folder_id(norm_target, pat_token=pat_token)
         has_folder_items = any(is_dir for _, is_dir in expected_top_items)
 
@@ -1912,6 +1937,7 @@ class PikPakCliProvider:
 
                 default_landed_probe = _probe_isolated_dir
 
+            pat_token, _ = await self._get_verified_cli_pat_token(active_binding)
             try:
                 await self._execute_restore_and_wait(
                     share_id=share_id,
@@ -1945,6 +1971,7 @@ class PikPakCliProvider:
         await self._snapshot_store.clear_task_snapshots(task_id)
         try:
             # Step 1: BEFORE snapshot (restore has NOT started yet -> uncertain=False on limit)
+            pat_token, _ = await self._get_verified_cli_pat_token(active_binding)
             try:
                 before_ids = await self._capture_folder_snapshot(
                     task_id,
@@ -1979,6 +2006,7 @@ class PikPakCliProvider:
                 direct_landed_probe = _probe_direct_dir
 
             # Step 2: Restore share into baseFolderID and poll restore_task_id (NEVER replay!)
+            pat_token, _ = await self._get_verified_cli_pat_token(active_binding)
             try:
                 await self._execute_restore_and_wait(
                     share_id=share_id,
@@ -2001,6 +2029,7 @@ class PikPakCliProvider:
 
             # Step 3: AFTER snapshot & paginated SQL diff -> await on_items_batch per page
             try:
+                pat_token, _ = await self._get_verified_cli_pat_token(active_binding)
                 await self._capture_folder_snapshot(
                     task_id,
                     folder_id,
@@ -2118,8 +2147,8 @@ class PikPakCliProvider:
                     if not isinstance(raw, dict):
                         continue
                     fid = str(raw.get("id") or "").strip()
-                    fname = str(raw.get("name") or "")
-                    if fid:
+                    fname = str(raw.get("name") or "").strip()
+                    if fid and not fid.startswith("-"):
                         mapping[fid] = fname
 
             if target_ids.issubset(mapping.keys()):

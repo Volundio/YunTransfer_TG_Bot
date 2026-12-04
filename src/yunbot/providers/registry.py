@@ -43,5 +43,12 @@ class ProviderRegistry:
         return tuple(p.recognizer for p in self._by_id.values())
 
     async def close_all(self) -> None:
+        first_error: Exception | None = None
         for provider in self._by_id.values():
-            await provider.close()
+            try:
+                await provider.close()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error

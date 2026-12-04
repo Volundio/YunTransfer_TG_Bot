@@ -255,6 +255,19 @@ def strip_command_prefix(text: str) -> tuple[str | None, str]:
     return command_lower, remaining
 
 
+def extract_bare_passcode(text: str) -> str | None:
+    """Extract a single bare 4..12-char alphanumeric passcode after command/-n stripping."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    _, working = strip_command_prefix(text)
+    if "-n" in working and _NO_SUBDIR_RE.search(working) is not None:
+        working = _NO_SUBDIR_RE.sub(" ", working)
+    candidate = working.strip()
+    if not candidate or not _CODE_4_TO_12_RE.fullmatch(candidate):
+        return None
+    return candidate
+
+
 def _trim_candidate_url(raw_url: str) -> str:
     """Strip trailing CN/EN punctuation and normalize valid http:// URLs to https://."""
     trimmed = raw_url.rstrip(_TRAILING_URL_PUNCTUATION)

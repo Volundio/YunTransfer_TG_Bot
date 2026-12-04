@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
 
-from yunbot.domain.parsing import parse_transfer_text, strip_command_prefix
+from yunbot.domain.parsing import extract_bare_passcode, parse_transfer_text, strip_command_prefix
 from yunbot.models import (
     MAX_BATCH_LINKS_PER_MESSAGE,
     PENDING_INPUT_TTL_SECONDS,
@@ -194,7 +194,11 @@ class InputAssembler:
 
         existing = await self._get_pending(chat_id, user_id)
         had_expired_pending = False
+        expired_pending_pikpak_url = False
         if existing is not None and (ts - existing.updated_at > ttl):
+            expired_pending_pikpak_url = bool(
+                existing.url is not None and existing.provider_hint == "pikpak"
+            )
             await self._delete_pending(chat_id, user_id)
             had_expired_pending = True
             existing = None
@@ -319,7 +323,14 @@ class InputAssembler:
             )
 
         # Case B: Current message supplies ONLY an extraction code (no URL).
-        if parsed.code is not None:
+        has_pending_pikpak_url = (
+            existing is not None and existing.url is not None and existing.provider_hint == "pikpak"
+        ) or expired_pending_pikpak_url
+        resolved_code = parsed.code
+        if resolved_code is None and has_pending_pikpak_url:
+            resolved_code = extract_bare_passcode(stripped)
+
+        if resolved_code is not None:
             if had_expired_pending:
                 return AssembleResult(
                     action=AssembleAction.ERROR,
@@ -350,7 +361,7 @@ class InputAssembler:
                     provider_id=existing.provider_hint,
                     url=existing.url,
                     external_id=existing.external_id,
-                    code=parsed.code,
+                    code=resolved_code,
                     no_subdir=merged_no_subdir,
                     sub_dir_fid=sub_dir_fid,
                 )
@@ -375,7 +386,7 @@ class InputAssembler:
                     provider_hint=provider_hint,
                     url=None,
                     external_id=None,
-                    code=parsed.code,
+                    code=resolved_code,
                     no_subdir=merged_no_subdir,
                     prompt_message_id=None,
                     updated_at=ts,
@@ -607,7 +618,11 @@ class InputAssembler:
                 no_subdir=merged_no_subdir,
             )
 
-        if parsed.code is None or not row.url or not row.external_id or not row.provider_hint:
+        resolved_code = parsed.code
+        if resolved_code is None and parsed.share is None and row.provider_hint == "pikpak":
+            resolved_code = extract_bare_passcode(text)
+
+        if resolved_code is None or not row.url or not row.external_id or not row.provider_hint:
             return AssembleResult(
                 action=AssembleAction.NEED_PASSWORD,
                 no_subdir=merged_no_subdir,
@@ -620,7 +635,7 @@ class InputAssembler:
             provider_id=row.provider_hint,
             url=row.url,
             external_id=row.external_id,
-            code=parsed.code,
+            code=resolved_code,
             no_subdir=merged_no_subdir,
             sub_dir_fid=sub_dir_fid,
         )

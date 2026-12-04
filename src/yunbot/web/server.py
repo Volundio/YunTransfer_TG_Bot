@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlparse
 
 from aiohttp import web
 
@@ -104,6 +105,23 @@ SECRET_SETTING_CLEAR_FLAGS: dict[str, str] = {
     "OPENLIST_PASSWORD": "CLEAR_OPENLIST_PASSWORD",
     "BAIDU_CLIENT_SECRET": "CLEAR_BAIDU_CLIENT_SECRET",
 }
+
+_SQLITE_INT64_MIN: int = -(1 << 63)
+_SQLITE_INT64_MAX: int = (1 << 63) - 1
+_MAX_TASKS_QUERY_OFFSET: int = 1_000_000_000
+
+
+def _sanitize_http_url(raw_url: str | None) -> str | None:
+    """Validate that an outbound authorization/verification URL strictly uses http(s)://."""
+    if not raw_url or not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or not parsed.netloc:
+        return None
+    return cleaned
 
 
 # ==============================================================================
@@ -609,7 +627,7 @@ async def _serialize_provider_card(
         )
 
     try:
-        oauth_url = provider.get_oauth_authorize_url()
+        oauth_url = _sanitize_http_url(provider.get_oauth_authorize_url())
     except Exception:
         oauth_url = None
 
@@ -792,7 +810,15 @@ class _WebPanelHandler:
                         "Origin 校验未通过",
                     )
 
-            return await handler(request)
+            response = await handler(request)
+            if (
+                raw_cookie
+                and path != "/api/auth/logout"
+                and "Set-Cookie" not in response.headers
+                and self.auth.session_manager.validate_session(raw_cookie, touch=False)
+            ):
+                self.auth.session_manager.apply_session_cookie(response, raw_cookie)
+            return response
 
         raise web.HTTPNotFound()
 
@@ -804,7 +830,10 @@ class _WebPanelHandler:
         raw_cookie = request.cookies.get(self.auth.session_manager.cookie_name)
         if not self.auth.session_manager.validate_session(raw_cookie):
             raise web.HTTPFound(location="/login")
-        return web.Response(text=self.index_html, content_type="text/html", charset="utf-8")
+        resp = web.Response(text=self.index_html, content_type="text/html", charset="utf-8")
+        if raw_cookie:
+            self.auth.session_manager.apply_session_cookie(resp, raw_cookie)
+        return resp
 
     async def handle_login_page(self, _request: web.Request) -> web.StreamResponse:
         return web.Response(text=self.index_html, content_type="text/html", charset="utf-8")
@@ -859,6 +888,9 @@ class _WebPanelHandler:
             self.auth.rate_limiter.record_failure(client_ip)
             return _json_error(401, "INVALID_OTT", "一次性登录令牌无效或已过期")
 
+        prev_cookie = request.cookies.get(self.auth.session_manager.cookie_name)
+        if prev_cookie:
+            self.auth.session_manager.destroy_session(prev_cookie)
         session_token = self.auth.session_manager.create_session()
         resp = web.json_response({"ok": True})
         self.auth.session_manager.apply_session_cookie(resp, session_token)
@@ -1167,10 +1199,13 @@ class _WebPanelHandler:
             )
         await _read_json_object(request, allow_empty=True)
         flow = await provider.start_interactive_auth()
+        safe_uri = _sanitize_http_url(flow.verification_uri)
+        if safe_uri is None:
+            raise YunBotError(ErrorCode.INTERNAL_ERROR, "设备码验证链接格式无效")
         return web.json_response(
             {
                 "ok": True,
-                "verification_uri": flow.verification_uri,
+                "verification_uri": safe_uri,
                 "user_code": flow.user_code,
                 "expires_in": int(flow.expires_in),
                 "interval": int(flow.interval),
@@ -1316,7 +1351,12 @@ class _WebPanelHandler:
         if action not in ("add", "remove"):
             return _json_error(400, "INVALID_ACTION", "action 必须为 'add' 或 'remove'")
 
-        user_id = parse_bounded_int(payload.get("user_id", ""), field_name="user_id", min_value=1)
+        user_id = parse_bounded_int(
+            payload.get("user_id", ""),
+            field_name="user_id",
+            min_value=1,
+            max_value=_SQLITE_INT64_MAX,
+        )
 
         raw_lt = payload.get("list_type")
         list_type: AccessListType | None = None
@@ -1397,6 +1437,7 @@ class _WebPanelHandler:
         chat_id = parse_bounded_int(
             payload.get("chat_id", ""),
             field_name="chat_id",
+            min_value=_SQLITE_INT64_MIN,
             max_value=-1,
         )
 
@@ -1499,14 +1540,30 @@ class _WebPanelHandler:
         self, provider_ids: set[str]
     ) -> dict[str, str | None]:
         bindings: dict[str, str | None] = {}
+        get_cred_fn = getattr(self.storage, "get_credential", None)
         for pid in provider_ids:
+            if callable(get_cred_fn):
+                try:
+                    cred = await _call_maybe_async(get_cred_fn, pid)
+                    stored_binding = (
+                        str(getattr(cred, "account_binding_id", "") or "").strip()
+                        if cred is not None
+                        else ""
+                    )
+                    if stored_binding:
+                        bindings[pid] = stored_binding
+                        continue
+                except Exception:
+                    pass
+
             prov = self.providers.find(pid)
             if prov is None:
                 bindings[pid] = None
                 continue
             try:
                 st = await prov.get_account_status()
-                bindings[pid] = st.account_binding_id if st.authorized else None
+                raw_binding = str(st.account_binding_id or "").strip()
+                bindings[pid] = raw_binding if raw_binding else None
             except Exception:
                 bindings[pid] = None
         return bindings
@@ -1578,7 +1635,12 @@ class _WebPanelHandler:
         raw_status = request.query.get("status", "").strip()
 
         limit = parse_bounded_int(raw_limit, field_name="limit", min_value=1, max_value=100)
-        offset = parse_bounded_int(raw_offset, field_name="offset", min_value=0)
+        offset = parse_bounded_int(
+            raw_offset,
+            field_name="offset",
+            min_value=0,
+            max_value=_MAX_TASKS_QUERY_OFFSET,
+        )
 
         status_filter: TaskStatus | None = None
         if raw_status and raw_status.lower() != "all":
@@ -1631,7 +1693,7 @@ class _WebPanelHandler:
                     "provider_display_name": prov_name,
                     "account_binding_id": task.account_binding_id,
                     "openlist_binding_id": task.openlist_binding_id,
-                    "share_title": task.share_title,
+                    "share_title": redact_sensitive_text(task.share_title),
                     "base_save_path": task.base_save_path,
                     "openlist_base_path": task.openlist_base_path,
                     "no_subdir": bool(task.no_subdir),

@@ -30,6 +30,7 @@ from yunbot.models import (
     ProviderAuthInvalidError,
     TaskRecord,
     TaskStatus,
+    await_cleanup_uninterruptibly,
     redact_sensitive_text,
 )
 from yunbot.providers.registry import ProviderRegistry
@@ -433,8 +434,11 @@ class Janitor:
                         )
                         continue
 
-                await self._storage.delete_task(fresh.task_id)
+                await await_cleanup_uninterruptibly(self._storage.delete_task(fresh.task_id))
                 pruned += 1
+                cur_task = asyncio.current_task()
+                if cur_task is not None and cur_task.cancelling() > 0:
+                    await asyncio.sleep(0)
 
         return pruned
 

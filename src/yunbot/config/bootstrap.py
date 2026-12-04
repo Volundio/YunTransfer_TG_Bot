@@ -114,6 +114,15 @@ def validate_timezone(raw_tz: str) -> str:
     return tz_name
 
 
+def _format_canonical_authority(scheme: str, hostname: str, port: int | None) -> str:
+    """Format lowercase RFC 6454 authority, wrapping IPv6 literals and omitting default ports."""
+    host_str = f"[{hostname}]" if ":" in hostname else hostname
+    is_default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    if port is None or is_default_port:
+        return host_str
+    return f"{host_str}:{port}"
+
+
 def parse_root_origin_url(
     raw_url: str, *, field_name: str = "WEB_BASE_URL"
 ) -> tuple[str, str, bool]:
@@ -139,16 +148,19 @@ def parse_root_origin_url(
     if parsed.netloc.endswith(":"):
         raise ValueError(f"{field_name} has an empty port")
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise ValueError(f"{field_name} has an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"{field_name} port must be between 1 and 65535")
 
     if parsed.path not in ("", "/"):
         raise ValueError(f"{field_name} must be a root origin URL without subpath")
     if parsed.params or parsed.query or parsed.fragment:
         raise ValueError(f"{field_name} must not include params, query, or fragment")
 
-    origin = f"{scheme}://{parsed.netloc}"
+    authority = _format_canonical_authority(scheme, parsed.hostname, port)
+    origin = f"{scheme}://{authority}"
     return origin, origin, scheme == "https"
 
 
@@ -179,16 +191,19 @@ def parse_http_url(
     if parsed.netloc.endswith(":"):
         raise ValueError(f"{field_name} has an empty port")
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise ValueError(f"{field_name} has an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"{field_name} port must be between 1 and 65535")
     if parsed.params or parsed.query or parsed.fragment:
         raise ValueError(f"{field_name} must not include params, query, or fragment")
 
     clean_path = ""
     if parsed.path and parsed.path != "/":
         clean_path = normalize_posix_path(parsed.path, allow_root=False)
-    return f"{scheme}://{parsed.netloc}{clean_path}"
+    authority = _format_canonical_authority(scheme, parsed.hostname, port)
+    return f"{scheme}://{authority}{clean_path}"
 
 
 def parse_trusted_proxies(raw: str) -> tuple[str, ...]:

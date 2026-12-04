@@ -288,7 +288,13 @@ def _extract_set_cookie_updates(set_cookie_headers: Sequence[str]) -> dict[str, 
             for key, morsel in sc.items():
                 parsed_any = True
                 max_age = str(morsel["max-age"] or "").strip()
-                if max_age == "0" or not morsel.value:
+                if max_age:
+                    try:
+                        if int(max_age) <= 0:
+                            continue
+                    except ValueError:
+                        pass
+                if not morsel.value or morsel.value.strip().lower() == "deleted":
                     continue
                 updates[key] = morsel.value
         except CookieError:
@@ -300,7 +306,12 @@ def _extract_set_cookie_updates(set_cookie_headers: Sequence[str]) -> dict[str, 
                 raw_k, raw_v = first_seg.split("=", 1)
                 key = raw_k.strip()
                 val = raw_v.strip()
-                if key and key.lower() not in _COOKIE_ATTR_NAMES and val:
+                if (
+                    key
+                    and key.lower() not in _COOKIE_ATTR_NAMES
+                    and val
+                    and val.lower() != "deleted"
+                ):
                     updates[key] = val
     return updates
 
@@ -640,6 +651,25 @@ class QuarkProvider:
                 )
                 break
 
+            if save_status >= 500:
+                logger.warning(
+                    "Quark sharepage/save uncertain HTTP %d on batch offset=%d",
+                    save_status,
+                    offset,
+                )
+                uncertain = True
+                failed_count += total_to_process - offset
+                last_error_code = (
+                    ErrorCode.TRANSFER_PARTIAL if succeeded_count > 0 else ErrorCode.INTERNAL_ERROR
+                )
+                last_error_message = format_error_message(
+                    last_error_code,
+                    ok_count=succeeded_count,
+                    fail_count=failed_count,
+                    task_id=task_id,
+                )
+                break
+
             try:
                 self._check_response_errors(
                     save_status,
@@ -923,7 +953,7 @@ class QuarkProvider:
                     skipped_items.append(item)
                 continue
 
-            state = await self._probe_missing_item_state(
+            state, pdir_fid, cur_name, cur_is_dir = await self._probe_missing_item_state(
                 item.item_id,
                 binding_id=binding_id,
             )
@@ -932,7 +962,15 @@ class QuarkProvider:
                 if deleted_ids_sink is not None:
                     deleted_ids_sink.append(item.item_id)
             elif state == "alive":
-                skipped_items.append(item)
+                if (
+                    base_fid
+                    and pdir_fid == base_fid
+                    and cur_name == item.name
+                    and cur_is_dir == item.is_dir
+                ):
+                    to_delete.append(item)
+                else:
+                    skipped_items.append(item)
             else:
                 failed_items.append(item)
 
@@ -1490,10 +1528,11 @@ class QuarkProvider:
         item_id: str,
         *,
         binding_id: str,
-    ) -> str:
+    ) -> tuple[str, str, str, bool]:
         """Check `file/info` for an item absent from `base_fid`.
 
-        Returns `"deleted"`, `"alive"`, or `"error"`.
+        Returns `(state, pdir_fid, file_name, is_dir)` where `state` is
+        `"deleted"`, `"alive"`, or `"error"`.
         """
         try:
             http_status, payload = await self._request_json(
@@ -1510,16 +1549,16 @@ class QuarkProvider:
                 item_id,
                 redact_sensitive_text(str(exc)),
             )
-            return "error"
+            return "error", "", "", False
 
         if http_status == 404:
-            return "deleted"
+            return "deleted", "", "", False
         if http_status == 429:
-            return "error"
+            return "error", "", "", False
         if http_status in (401, 403):
             raise ProviderAuthInvalidError("夸克网盘")
         if http_status >= 500 or not isinstance(payload, dict):
-            return "error"
+            return "error", "", "", False
 
         body_status = payload.get("status")
         raw_code = payload.get("code")
@@ -1530,16 +1569,34 @@ class QuarkProvider:
         except (TypeError, ValueError):
             code_int = None
 
-        if body_status in (401, 403) or code_int in _AUTH_INVALID_CODES:
+        msg = str(payload.get("message") or "").strip()
+        msg_lower = msg.lower()
+
+        if (
+            body_status in (401, 403)
+            or code_int in _AUTH_INVALID_CODES
+            or "未登录" in msg
+            or "登录已过期" in msg
+        ):
             raise ProviderAuthInvalidError("夸克网盘")
-        if body_status == 429:
-            return "error"
-        if body_status == 404 or (code_int is not None and code_int != 0):
-            return "deleted"
+        if body_status == 429 or "频繁" in msg or "rate limit" in msg_lower:
+            return "error", "", "", False
+        if isinstance(body_status, int) and body_status >= 500:
+            return "error", "", "", False
+        if (
+            body_status == 404
+            or code_int in _NOT_FOUND_CODES
+            or any(kw in msg for kw in ("不存在", "已删除"))
+        ):
+            return "deleted", "", "", False
+        if code_int is not None and code_int != 0:
+            return "error", "", "", False
+        if body_status not in (None, 200):
+            return "error", "", "", False
 
         data = payload.get("data")
         if not data:
-            return "deleted"
+            return "deleted", "", "", False
 
         info: dict[str, Any] | None = None
         if isinstance(data, dict):
@@ -1557,11 +1614,11 @@ class QuarkProvider:
                 info = first
 
         if not info:
-            return "deleted"
+            return "deleted", "", "", False
 
         fid = str(info.get("fid") or "").strip()
         if not fid:
-            return "deleted"
+            return "deleted", "", "", False
         if (
             bool(info.get("ban"))
             or bool(info.get("trashed"))
@@ -1569,9 +1626,11 @@ class QuarkProvider:
             or bool(info.get("deleted"))
             or bool(info.get("is_delete"))
         ):
-            return "deleted"
+            return "deleted", "", "", False
 
-        return "alive"
+        pdir_fid = str(info.get("pdir_fid") or "").strip()
+        file_name = str(info.get("file_name") or "").strip()
+        return "alive", pdir_fid, file_name, _is_entry_dir(info)
 
     async def _delete_fids_strict(
         self,
@@ -1680,14 +1739,6 @@ class QuarkProvider:
             headers=headers,
             timeout=timeout,
         ) as resp:
-            set_cookie_lines = _get_set_cookie_headers(resp.headers)
-            if set_cookie_lines and resp.status not in (401, 403):
-                await self._apply_set_cookie_updates(
-                    set_cookie_lines,
-                    expected_binding_id=expected_binding_id,
-                    transient_cookie_jar=transient_cookie_jar,
-                )
-
             try:
                 parsed = await read_bounded_json(resp)
             except json.JSONDecodeError:
@@ -1695,6 +1746,27 @@ class QuarkProvider:
 
             if parsed is not None and not isinstance(parsed, dict):
                 parsed = {"status": resp.status, "code": 0, "data": parsed}
+
+            set_cookie_lines = _get_set_cookie_headers(resp.headers)
+            if set_cookie_lines and resp.status < 500 and resp.status not in (401, 403):
+                auth_failed_body = False
+                if isinstance(parsed, dict):
+                    body_status = parsed.get("status")
+                    raw_code = parsed.get("code")
+                    code_int: int | None = None
+                    try:
+                        if raw_code is not None:
+                            code_int = int(raw_code)
+                    except (TypeError, ValueError):
+                        code_int = None
+                    if body_status in (401, 403) or code_int in _AUTH_INVALID_CODES:
+                        auth_failed_body = True
+                if not auth_failed_body:
+                    await self._apply_set_cookie_updates(
+                        set_cookie_lines,
+                        expected_binding_id=expected_binding_id,
+                        transient_cookie_jar=transient_cookie_jar,
+                    )
 
             return resp.status, parsed
 

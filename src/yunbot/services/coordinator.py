@@ -33,6 +33,7 @@ from yunbot.models import (
     TG_PROGRESS_MIN_INTERVAL_SECONDS,
     TRANSFER_QUEUE_MAXSIZE,
     TRANSFER_WORKERS,
+    ApiResponseTooLargeError,
     BindingMismatchError,
     BootstrapConfigSnapshot,
     ErrorCode,
@@ -88,7 +89,7 @@ class CoordinatorStorage(Protocol):
         self,
         task_id: str,
         batch: Sequence[TransferredEntry],
-    ) -> int | None: ...
+    ) -> Sequence[TransferredEntry] | int | None: ...
 
     async def list_transfer_items(self, task_id: str) -> Sequence[TransferItemRecord]: ...
 
@@ -209,13 +210,17 @@ async def _invoke_flexible_binding_resolver(
             ):
                 continue
             name = p.name.lower()
+            is_positional = p.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
             if "provider" in name:
                 val: Any = provider_id
             elif "path" in name:
                 val = openlist_base_path
-            elif pos_index == 0:
+            elif is_positional and pos_index == 0:
                 val = provider_id
-            elif pos_index == 1:
+            elif is_positional and pos_index == 1:
                 val = openlist_base_path
             else:
                 if p.default is not inspect.Parameter.empty:
@@ -241,6 +246,38 @@ async def _invoke_flexible_binding_resolver(
         return None
     text = str(outcome).strip()
     return text or None
+
+
+def _callable_accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+async def _invoke_verified_delete_directory(
+    provider: Any,
+    validated_dir: str,
+    *,
+    expected_binding_id: str,
+) -> None:
+    current_binding = await provider.get_current_binding_id()
+    if current_binding != expected_binding_id:
+        raise BindingMismatchError()
+    fn = provider.delete_directory
+    if _callable_accepts_kwarg(fn, "expected_binding_id"):
+        await fn(validated_dir, expected_binding_id=expected_binding_id)
+    else:
+        await fn(validated_dir)
 
 
 # ==============================================================================
@@ -705,7 +742,7 @@ class TransferCoordinator:
                         provider_id,
                         openlist_base_path,
                     )
-                except OpenListUnavailableError as exc:
+                except (OpenListUnavailableError, ApiResponseTooLargeError) as exc:
                     LOGGER.warning(
                         "OpenList unavailable during binding snapshot provider=%s err=%s",
                         provider_id,
@@ -722,8 +759,8 @@ class TransferCoordinator:
                 )
 
         if not binding_id and snap.openlist_instance_epoch:
-            mount_epoch = snap.get_mount_epoch(provider_id)
-            binding_id = f"openlist:{snap.openlist_instance_epoch}:{provider_id}:{mount_epoch}"
+            mount_epoch = snap.get_mount_epoch(provider_id) or "0"
+            binding_id = f"ol:{snap.openlist_instance_epoch}:{provider_id}:{mount_epoch}"
 
         if not binding_id:
             return None, None
@@ -855,6 +892,7 @@ class TransferCoordinator:
         entered_dir_lock = False
         entered_cloud_transfer = False
         persisted_items = 0
+        saw_items_batch = False
         last_progress_mono = 0.0
 
         async def on_remote_task(remote_ref: str) -> None:
@@ -893,16 +931,21 @@ class TransferCoordinator:
                 )
 
         async def on_items_batch(batch: Sequence[TransferredEntry]) -> None:
-            nonlocal persisted_items
+            nonlocal persisted_items, saw_items_batch
             if not batch:
                 return
+            saw_items_batch = True
             inserted = await self._storage.append_transfer_items_batch(job.task_id, batch)
-            if isinstance(inserted, int):
+            if isinstance(inserted, int) and not isinstance(inserted, bool):
                 persisted_items += inserted
+            elif isinstance(inserted, Sequence) and not isinstance(
+                inserted, (str, bytes, bytearray)
+            ):
+                persisted_items += len(inserted)
             else:
                 persisted_items += len(batch)
 
-        async def _run_transfer_body() -> None:
+        async def _run_transfer_body() -> Any | None:
             nonlocal task, created_dir_on_cloud, entered_dir_lock, entered_cloud_transfer
 
             if not job.no_subdir:
@@ -915,7 +958,7 @@ class TransferCoordinator:
                     self._scheduler.on_dir_lock_entered(job)
                     task = await self._storage.get_task(job.task_id)
                     if task is None or task.status != TaskStatus.QUEUED:
-                        return
+                        return None
                     if await provider.get_current_binding_id() != task.account_binding_id:
                         raise BindingMismatchError()
                     assert task.task_dir_path is not None
@@ -932,7 +975,7 @@ class TransferCoordinator:
                 assert task is not None and task.task_dir_path is not None
                 await self._safe_notify_panel(task)
                 entered_cloud_transfer = True
-                outcome = await provider.transfer(
+                return await provider.transfer(
                     job.share,
                     task.task_dir_path,
                     task_id=job.task_id,
@@ -941,53 +984,58 @@ class TransferCoordinator:
                     on_remote_task=on_remote_task,
                     on_progress=on_progress,
                 )
-            else:
-                # -n Direct mode (R01, R07): hold dir_lock across full transfer + batch DB commits
-                async with self.acquire_dir_lock(
-                    job.dir_key,
-                    timeout=self._dir_lock_wait_timeout,
-                ):
-                    entered_dir_lock = True
-                    self._scheduler.on_dir_lock_entered(job)
-                    task = await self._storage.get_task(job.task_id)
-                    if task is None or task.status != TaskStatus.QUEUED:
-                        return
-                    provider.validate_transfer_mode(no_subdir=True)
-                    if await provider.get_current_binding_id() != task.account_binding_id:
-                        raise BindingMismatchError()
-                    await update_task_fields(
-                        self._storage,
-                        job.task_id,
-                        status=TaskStatus.TRANSFERRING,
-                        transfer_uncertain=True,
-                    )
-                    task = replace(
-                        task,
-                        status=TaskStatus.TRANSFERRING,
-                        transfer_uncertain=True,
-                    )
-                    await self._safe_notify_panel(task)
-                    entered_cloud_transfer = True
-                    outcome = await provider.transfer(
-                        job.share,
-                        task.base_save_path,
-                        task_id=job.task_id,
-                        collect_items=True,
-                        on_items_batch=on_items_batch,
-                        on_remote_task=on_remote_task,
-                        on_progress=on_progress,
-                    )
 
-            assert task is not None
-            await self._complete_transfer_outcome(
-                task=task,
-                provider_display_name=provider.spec.display_name,
-                outcome=outcome,
-                persisted_items=persisted_items,
-            )
+            # -n Direct mode (R01, R07): hold dir_lock across full transfer + batch DB commits
+            async with self.acquire_dir_lock(
+                job.dir_key,
+                timeout=self._dir_lock_wait_timeout,
+            ):
+                entered_dir_lock = True
+                self._scheduler.on_dir_lock_entered(job)
+                task = await self._storage.get_task(job.task_id)
+                if task is None or task.status != TaskStatus.QUEUED:
+                    return None
+                provider.validate_transfer_mode(no_subdir=True)
+                if await provider.get_current_binding_id() != task.account_binding_id:
+                    raise BindingMismatchError()
+                await update_task_fields(
+                    self._storage,
+                    job.task_id,
+                    status=TaskStatus.TRANSFERRING,
+                    transfer_uncertain=True,
+                )
+                task = replace(
+                    task,
+                    status=TaskStatus.TRANSFERRING,
+                    transfer_uncertain=True,
+                )
+                await self._safe_notify_panel(task)
+                entered_cloud_transfer = True
+                return await provider.transfer(
+                    job.share,
+                    task.base_save_path,
+                    task_id=job.task_id,
+                    collect_items=True,
+                    on_items_batch=on_items_batch,
+                    on_remote_task=on_remote_task,
+                    on_progress=on_progress,
+                )
 
+        outcome: Any | None = None
         try:
-            await asyncio.wait_for(_run_transfer_body(), timeout=self._max_transfer_duration)
+            outcome = await asyncio.wait_for(
+                _run_transfer_body(),
+                timeout=self._max_transfer_duration,
+            )
+            if outcome is not None:
+                assert task is not None
+                await self._complete_transfer_outcome(
+                    task=task,
+                    provider_display_name=provider.spec.display_name,
+                    outcome=outcome,
+                    persisted_items=persisted_items,
+                    saw_items_batch=saw_items_batch,
+                )
         except TimeoutError:
             if not entered_dir_lock:
                 self._scheduler.requeue_after_lock_miss(job)
@@ -998,6 +1046,7 @@ class TransferCoordinator:
                 error_message=format_error_message(ErrorCode.INTERNAL_ERROR, task_id=job.task_id),
                 transfer_uncertain=bool(job.no_subdir and entered_cloud_transfer),
                 item_count=persisted_items,
+                resolve_db_items=bool(job.no_subdir and saw_items_batch),
             )
         except ProviderNeedPasswordError:
             if (
@@ -1011,7 +1060,11 @@ class TransferCoordinator:
                         job.dir_key,
                         timeout=self._dir_lock_wait_timeout,
                     ):
-                        await provider.delete_directory(task.task_dir_path)
+                        await _invoke_verified_delete_directory(
+                            provider,
+                            task.task_dir_path,
+                            expected_binding_id=task.account_binding_id,
+                        )
                 except Exception as clean_exc:
                     LOGGER.warning(
                         "Failed to clean empty task_dir after NEED_PASSWORD task=%s err=%s",
@@ -1029,19 +1082,29 @@ class TransferCoordinator:
                 error_message=exc.user_message,
                 transfer_uncertain=bool(job.no_subdir and entered_cloud_transfer),
                 item_count=persisted_items,
+                resolve_db_items=bool(job.no_subdir and saw_items_batch),
             )
         except asyncio.CancelledError:
             if entered_dir_lock:
+                cancel_uncertain = (
+                    False
+                    if (
+                        not job.no_subdir
+                        or (
+                            outcome is not None
+                            and not outcome.uncertain
+                            and outcome.error_code is None
+                        )
+                    )
+                    else bool(entered_cloud_transfer)
+                )
                 try:
-                    await asyncio.shield(
-                        update_task_fields(
-                            self._storage,
+                    await await_cleanup_uninterruptibly(
+                        self._abort_inflight_on_cancel(
                             job.task_id,
-                            status=TaskStatus.FAILED,
-                            transfer_uncertain=bool(job.no_subdir and entered_cloud_transfer),
+                            transfer_uncertain=cancel_uncertain,
                             item_count=persisted_items,
-                            error_code=ErrorCode.INTERNAL_ERROR,
-                            error_message="服务停止中断",
+                            resolve_db_items=bool(job.no_subdir and saw_items_batch),
                         )
                     )
                 except Exception:
@@ -1059,6 +1122,50 @@ class TransferCoordinator:
                 error_message=format_error_message(ErrorCode.INTERNAL_ERROR, task_id=job.task_id),
                 transfer_uncertain=bool(job.no_subdir and entered_cloud_transfer),
                 item_count=persisted_items,
+                resolve_db_items=bool(job.no_subdir and saw_items_batch),
+            )
+
+    async def _resolve_persisted_item_count(
+        self,
+        task_id: str,
+        *,
+        fallback_count: int,
+    ) -> int:
+        list_fn = getattr(self._storage, "list_transfer_items", None)
+        if callable(list_fn):
+            items = await list_fn(task_id)
+            return len(items)
+        return fallback_count
+
+    async def _abort_inflight_on_cancel(
+        self,
+        task_id: str,
+        *,
+        transfer_uncertain: bool,
+        item_count: int,
+        resolve_db_items: bool = False,
+    ) -> None:
+        async with self.acquire_task_lock(task_id):
+            existing = await self._storage.get_task(task_id)
+            if existing is None or existing.status not in (
+                TaskStatus.QUEUED,
+                TaskStatus.TRANSFERRING,
+            ):
+                return
+            resolved_count = (
+                await self._resolve_persisted_item_count(task_id, fallback_count=item_count)
+                if resolve_db_items
+                else item_count
+            )
+            await update_task_fields(
+                self._storage,
+                task_id,
+                status=TaskStatus.FAILED,
+                transfer_uncertain=transfer_uncertain,
+                item_count=resolved_count,
+                tg_send_eligible=False,
+                error_code=ErrorCode.INTERNAL_ERROR,
+                error_message="服务停止中断",
             )
 
     async def _complete_transfer_outcome(
@@ -1068,6 +1175,7 @@ class TransferCoordinator:
         provider_display_name: str,
         outcome: Any,
         persisted_items: int,
+        saw_items_batch: bool = False,
     ) -> None:
         share_title = (outcome.share_title or "").strip() or task.share_title
         clean_certain = (not outcome.uncertain) and (outcome.error_code is None)
@@ -1087,6 +1195,7 @@ class TransferCoordinator:
                 transfer_uncertain=final_uncertain,
                 item_count=persisted_items,
                 share_title=share_title,
+                resolve_db_items=bool(task.no_subdir and saw_items_batch),
             )
             return
 
@@ -1094,9 +1203,17 @@ class TransferCoordinator:
             outcome.failed_count > 0 or outcome.truncated_by_limit or outcome.uncertain
         )
         final_status = TaskStatus.PARTIAL if is_partial else TaskStatus.READY
-        final_item_count = (
-            persisted_items if (task.no_subdir and persisted_items > 0) else outcome.succeeded_count
-        )
+        if task.no_subdir and saw_items_batch:
+            final_item_count = await self._resolve_persisted_item_count(
+                task.task_id,
+                fallback_count=persisted_items,
+            )
+        else:
+            final_item_count = (
+                persisted_items
+                if (task.no_subdir and persisted_items > 0)
+                else outcome.succeeded_count
+            )
 
         if final_status == TaskStatus.PARTIAL:
             part_code = outcome.error_code or (
@@ -1143,6 +1260,11 @@ class TransferCoordinator:
                 tg_send_eligible = False
 
         async with self.acquire_task_lock(task.task_id):
+            if task.no_subdir and saw_items_batch:
+                final_item_count = await self._resolve_persisted_item_count(
+                    task.task_id,
+                    fallback_count=final_item_count,
+                )
             await update_task_fields(
                 self._storage,
                 task.task_id,
@@ -1168,6 +1290,7 @@ class TransferCoordinator:
         transfer_uncertain: bool,
         item_count: int,
         share_title: str | None = None,
+        resolve_db_items: bool = False,
     ) -> None:
         fields: dict[str, Any] = {
             "status": TaskStatus.FAILED,
@@ -1182,8 +1305,16 @@ class TransferCoordinator:
 
         async with self.acquire_task_lock(task_id):
             existing = await self._storage.get_task(task_id)
-            if existing is None:
+            if existing is None or existing.status not in (
+                TaskStatus.QUEUED,
+                TaskStatus.TRANSFERRING,
+            ):
                 return
+            if resolve_db_items:
+                fields["item_count"] = await self._resolve_persisted_item_count(
+                    task_id,
+                    fallback_count=item_count,
+                )
             await update_task_fields(self._storage, task_id, **fields)
             updated = await self._storage.get_task(task_id)
 
@@ -1366,19 +1497,7 @@ class TaskDeletionService:
 
     @staticmethod
     def _callable_accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
-        try:
-            sig = inspect.signature(fn)
-        except (TypeError, ValueError):
-            return False
-        for param in sig.parameters.values():
-            if param.kind == inspect.Parameter.VAR_KEYWORD:
-                return True
-            if param.name == kwarg_name and param.kind in (
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.KEYWORD_ONLY,
-            ):
-                return True
-        return False
+        return _callable_accepts_kwarg(fn, kwarg_name)
 
     async def _invoke_provider_delete_directory(
         self,
@@ -1387,14 +1506,11 @@ class TaskDeletionService:
         *,
         expected_binding_id: str,
     ) -> None:
-        current_binding = await provider.get_current_binding_id()
-        if current_binding != expected_binding_id:
-            raise BindingMismatchError()
-        fn = provider.delete_directory
-        if self._callable_accepts_kwarg(fn, "expected_binding_id"):
-            await fn(validated_dir, expected_binding_id=expected_binding_id)
-        else:
-            await fn(validated_dir)
+        await _invoke_verified_delete_directory(
+            provider,
+            validated_dir,
+            expected_binding_id=expected_binding_id,
+        )
 
     async def _invoke_provider_delete_items(
         self,
