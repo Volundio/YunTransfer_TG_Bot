@@ -197,16 +197,26 @@ async def _probe_group_migration_target(
     bot: Any,
     chat_id: int,
     *,
-    probe_user_id: int,
+    fallback_user_id: int,
 ) -> int | None:
-    """Return migrated supergroup `-100...` ID iff Telegram reports `TelegramMigrateToChat`."""
+    """Return migrated supergroup `-100...` ID iff Telegram reports `TelegramMigrateToChat`.
+
+    Uses `get_chat_member_count` so local TDLib (`telegram-bot-api`) queries the group on Telegram
+    without hitting TDLib's cached self-membership for `bot_me.id` and without requiring `admin_id`
+    to be in the group; falls back to `get_chat_member` only for minimal test doubles.
+    """
     if bot is None or isinstance(chat_id, bool) or not isinstance(chat_id, int) or chat_id >= 0:
         return None
+    get_count = getattr(bot, "get_chat_member_count", None)
     get_member = getattr(bot, "get_chat_member", None)
-    if not callable(get_member):
+    if not callable(get_count) and not callable(get_member):
         return None
     try:
-        await get_member(chat_id=chat_id, user_id=probe_user_id)
+        if callable(get_count):
+            await get_count(chat_id=chat_id)
+        else:
+            assert callable(get_member)
+            await get_member(chat_id=chat_id, user_id=fallback_user_id)
     except TelegramMigrateToChat as exc:
         new_chat_id = getattr(exc, "migrate_to_chat_id", None)
         if (
@@ -432,18 +442,11 @@ class Application:
                         redact_sensitive_text(str(exc)),
                     )
 
-    def _resolve_group_probe_user_id(self, bot_me: Any | None = None) -> int:
-        me = bot_me if bot_me is not None else getattr(self.bot, "_me", None)
-        me_id = getattr(me, "id", None)
-        if isinstance(me_id, int) and not isinstance(me_id, bool) and me_id > 0:
-            return me_id
-        return self.bootstrap.telegram_admin_id
-
     async def reconcile_whitelisted_groups(self, bot_me: Any | None = None) -> int:
         """Best-effort startup migration pass over upgraded groups in `group_whitelist`."""
+        _ = bot_me
         if self.bot is None or self.storage is None or self.access is None:
             return 0
-        probe_uid = self._resolve_group_probe_user_id(bot_me)
         migrated_count = 0
         try:
             entries = await self.storage.list_group_whitelist()
@@ -451,7 +454,7 @@ class Application:
                 new_gid = await _probe_group_migration_target(
                     self.bot,
                     entry.chat_id,
-                    probe_user_id=probe_uid,
+                    fallback_user_id=self.bootstrap.telegram_admin_id,
                 )
                 if new_gid is not None:
                     if await self.access.migrate_group_if_whitelisted(entry.chat_id, new_gid):
@@ -620,7 +623,7 @@ class Application:
                 return await _probe_group_migration_target(
                     bot_ref,
                     cid,
-                    probe_user_id=self._resolve_group_probe_user_id(),
+                    fallback_user_id=self.bootstrap.telegram_admin_id,
                 )
 
             self.membership = GroupMembershipProber(
