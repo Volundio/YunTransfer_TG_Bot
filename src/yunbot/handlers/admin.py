@@ -80,7 +80,12 @@ def build_admin_router(
         if message.from_user is None or message.from_user.id != admin_id:
             uid: int | str = message.from_user.id if message.from_user is not None else "未知"
             await message.reply(
-                format_error_message(ErrorCode.ACCESS_DENIED, user_id=uid),
+                format_error_message(
+                    ErrorCode.ACCESS_DENIED,
+                    user_id=uid,
+                    chat_id=message.chat.id,
+                    chat_type=message.chat.type,
+                ),
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
             return

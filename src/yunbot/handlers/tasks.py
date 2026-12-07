@@ -128,7 +128,12 @@ async def _invoke_check_access(
     else:
         allowed = bool(decision)
     if not allowed:
-        return False, format_error_message(ErrorCode.ACCESS_DENIED, user_id=user_id)
+        return False, format_error_message(
+            ErrorCode.ACCESS_DENIED,
+            user_id=user_id,
+            chat_id=chat_id,
+            chat_type=chat_type,
+        )
     return True, None
 
 
@@ -359,7 +364,12 @@ def build_tasks_router(
     async def handle_tasks_command(message: types.Message) -> None:
         if message.from_user is None:
             await message.reply(
-                format_error_message(ErrorCode.ACCESS_DENIED, user_id="未知"),
+                format_error_message(
+                    ErrorCode.ACCESS_DENIED,
+                    user_id="未知",
+                    chat_id=message.chat.id,
+                    chat_type=message.chat.type,
+                ),
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
             return
@@ -373,7 +383,13 @@ def build_tasks_router(
         )
         if not allowed:
             await message.reply(
-                deny_msg or format_error_message(ErrorCode.ACCESS_DENIED, user_id=operator_id),
+                deny_msg
+                or format_error_message(
+                    ErrorCode.ACCESS_DENIED,
+                    user_id=operator_id,
+                    chat_id=message.chat.id,
+                    chat_type=message.chat.type,
+                ),
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
             return
@@ -516,7 +532,12 @@ def build_tasks_router(
                 await callback.answer(
                     (
                         deny_msg
-                        or format_error_message(ErrorCode.ACCESS_DENIED, user_id=operator_id)
+                        or format_error_message(
+                            ErrorCode.ACCESS_DENIED,
+                            user_id=operator_id,
+                            chat_id=cb_chat_id,
+                            chat_type=cb_chat_type,
+                        )
                     )[:200],
                     show_alert=True,
                 )

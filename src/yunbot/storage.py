@@ -714,6 +714,44 @@ class SQLiteStorage:
             cur = await conn.execute("DELETE FROM group_whitelist WHERE chat_id = ?", (chat_id,))
             return cur.rowcount > 0
 
+    async def migrate_whitelisted_group(self, old_chat_id: int, new_chat_id: int) -> bool:
+        """Atomically replace `old_chat_id` with `new_chat_id` iff `old_chat_id` is whitelisted."""
+        if (
+            isinstance(old_chat_id, bool)
+            or not isinstance(old_chat_id, int)
+            or old_chat_id >= 0
+            or isinstance(new_chat_id, bool)
+            or not isinstance(new_chat_id, int)
+            or new_chat_id >= 0
+        ):
+            raise ValueError("Group chat_id must be a negative integer")
+        if old_chat_id == new_chat_id:
+            return False
+
+        now = time.time()
+        async with self._write_tx() as conn:
+            async with conn.execute(
+                "SELECT created_by FROM group_whitelist WHERE chat_id = ?",
+                (old_chat_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return False
+
+            created_by = int(row["created_by"]) if row["created_by"] is not None else 0
+            await conn.execute(
+                "DELETE FROM group_whitelist WHERE chat_id = ?",
+                (old_chat_id,),
+            )
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO group_whitelist (chat_id, created_at, created_by)
+                VALUES (?, ?, ?)
+                """,
+                (new_chat_id, now, created_by),
+            )
+            return True
+
     async def replace_seeded_access_lists(
         self,
         *,

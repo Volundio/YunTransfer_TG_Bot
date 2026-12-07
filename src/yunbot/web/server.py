@@ -1445,11 +1445,17 @@ class _WebPanelHandler:
             current = await self._read_access_payload()
             existing_ids = {g["chat_id"] for g in current["group_whitelist"]}
             if chat_id not in existing_ids and len(existing_ids) >= MAX_GROUP_WHITELIST_COUNT:
-                return _json_error(
-                    400,
-                    "GROUP_LIMIT_EXCEEDED",
-                    f"白名单群组数量已达上限 ({MAX_GROUP_WHITELIST_COUNT})",
-                )
+                resolved_in_existing = False
+                resolve_fn = getattr(self.access, "resolve_group_chat_id", None)
+                if callable(resolve_fn):
+                    resolved_cid = await _call_maybe_async(resolve_fn, chat_id)
+                    resolved_in_existing = resolved_cid in existing_ids
+                if not resolved_in_existing:
+                    return _json_error(
+                        400,
+                        "GROUP_LIMIT_EXCEEDED",
+                        f"白名单群组数量已达上限 ({MAX_GROUP_WHITELIST_COUNT})",
+                    )
 
             executed = False
             for target, m_names in (

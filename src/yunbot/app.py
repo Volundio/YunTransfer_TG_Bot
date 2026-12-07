@@ -25,7 +25,7 @@ import aiohttp
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramMigrateToChat
 from aiogram.types import BotCommand, LinkPreviewOptions
 
 from yunbot.config.runtime import RuntimeConfig
@@ -37,6 +37,7 @@ from yunbot.handlers.admin import build_admin_router
 from yunbot.handlers.tasks import build_tasks_router
 from yunbot.handlers.transfer import TelegramPanelSynchronizer, build_transfer_router
 from yunbot.models import (
+    MAX_GROUP_WHITELIST_COUNT,
     TG_API_STARTUP_BACKOFF_SECONDS,
     TG_API_STARTUP_MAX_WAIT_SECONDS,
     TG_LOCAL_UPLOAD_TIMEOUT_SECONDS,
@@ -182,10 +183,111 @@ class _BotMediaSenderAdapter:
         return await self._bot.send_message(chat_id, text)
 
 
-async def _probe_group_member(bot: Any, chat_id: int, user_id: int) -> bool:
+def _is_active_chat_member(member: Any) -> bool:
+    raw_status = getattr(member, "status", "")
+    status = str(getattr(raw_status, "value", raw_status) or "").lower()
+    if status in ("creator", "administrator", "member"):
+        return True
+    if status == "restricted":
+        return bool(getattr(member, "is_member", False))
+    return False
+
+
+async def _probe_group_migration_target(
+    bot: Any,
+    chat_id: int,
+    *,
+    probe_user_id: int,
+) -> int | None:
+    """Return migrated supergroup `-100...` ID iff Telegram reports `TelegramMigrateToChat`."""
+    if bot is None or isinstance(chat_id, bool) or not isinstance(chat_id, int) or chat_id >= 0:
+        return None
+    get_member = getattr(bot, "get_chat_member", None)
+    if not callable(get_member):
+        return None
+    try:
+        await get_member(chat_id=chat_id, user_id=probe_user_id)
+    except TelegramMigrateToChat as exc:
+        new_chat_id = getattr(exc, "migrate_to_chat_id", None)
+        if (
+            isinstance(new_chat_id, int)
+            and not isinstance(new_chat_id, bool)
+            and new_chat_id < 0
+            and new_chat_id != chat_id
+        ):
+            return new_chat_id
+        return None
+    except TelegramAPIError as exc:
+        LOGGER.debug(
+            "Group migration probe ignored non-migration error chat=%s err=%s",
+            chat_id,
+            redact_sensitive_text(str(exc)),
+        )
+        return None
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        LOGGER.warning(
+            "Unexpected error probing group migration chat=%s err=%s",
+            chat_id,
+            redact_sensitive_text(str(exc)),
+        )
+        return None
+    return None
+
+
+async def _probe_group_member(
+    bot: Any,
+    chat_id: int,
+    user_id: int,
+    *,
+    on_group_migrated: Callable[[int, int], Awaitable[Any]] | None = None,
+) -> bool:
     """Return True iff `user_id` is currently a member of group `chat_id` via Bot API."""
     try:
         member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+    except TelegramMigrateToChat as exc:
+        new_chat_id = getattr(exc, "migrate_to_chat_id", None)
+        if (
+            not isinstance(new_chat_id, int)
+            or isinstance(new_chat_id, bool)
+            or new_chat_id >= 0
+            or new_chat_id == chat_id
+        ):
+            return False
+        if on_group_migrated is not None:
+            try:
+                await on_group_migrated(chat_id, new_chat_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as mig_exc:
+                LOGGER.warning(
+                    "Auto-migrating whitelisted group failed old=%s new=%s err=%s",
+                    chat_id,
+                    new_chat_id,
+                    redact_sensitive_text(str(mig_exc)),
+                )
+        try:
+            member = await bot.get_chat_member(chat_id=new_chat_id, user_id=user_id)
+        except TelegramAPIError as retry_exc:
+            LOGGER.debug(
+                "get_chat_member retry on migrated chat=%s user=%s err=%s",
+                new_chat_id,
+                user_id,
+                redact_sensitive_text(str(retry_exc)),
+            )
+            return False
+        except asyncio.CancelledError:
+            raise
+        except Exception as retry_exc:
+            LOGGER.warning(
+                "Unexpected error retrying migrated group membership chat=%s user=%s err=%s",
+                new_chat_id,
+                user_id,
+                redact_sensitive_text(str(retry_exc)),
+            )
+            return False
+        return _is_active_chat_member(member)
     except TelegramAPIError as exc:
         LOGGER.debug(
             "get_chat_member returned non-member or inaccessible group chat=%s user=%s err=%s",
@@ -194,6 +296,8 @@ async def _probe_group_member(bot: Any, chat_id: int, user_id: int) -> bool:
             redact_sensitive_text(str(exc)),
         )
         return False
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         LOGGER.warning(
             "Unexpected error probing group membership chat=%s user=%s err=%s",
@@ -203,13 +307,7 @@ async def _probe_group_member(bot: Any, chat_id: int, user_id: int) -> bool:
         )
         return False
 
-    raw_status = getattr(member, "status", "")
-    status = str(getattr(raw_status, "value", raw_status) or "").lower()
-    if status in ("creator", "administrator", "member"):
-        return True
-    if status == "restricted":
-        return bool(getattr(member, "is_member", False))
-    return False
+    return _is_active_chat_member(member)
 
 
 class Application:
@@ -333,6 +431,39 @@ class Application:
                         "Initial PIKPAK_PAT verification skipped on startup: %s",
                         redact_sensitive_text(str(exc)),
                     )
+
+    def _resolve_group_probe_user_id(self, bot_me: Any | None = None) -> int:
+        me = bot_me if bot_me is not None else getattr(self.bot, "_me", None)
+        me_id = getattr(me, "id", None)
+        if isinstance(me_id, int) and not isinstance(me_id, bool) and me_id > 0:
+            return me_id
+        return self.bootstrap.telegram_admin_id
+
+    async def reconcile_whitelisted_groups(self, bot_me: Any | None = None) -> int:
+        """Best-effort startup migration pass over upgraded groups in `group_whitelist`."""
+        if self.bot is None or self.storage is None or self.access is None:
+            return 0
+        probe_uid = self._resolve_group_probe_user_id(bot_me)
+        migrated_count = 0
+        try:
+            entries = await self.storage.list_group_whitelist()
+            for entry in list(entries)[:MAX_GROUP_WHITELIST_COUNT]:
+                new_gid = await _probe_group_migration_target(
+                    self.bot,
+                    entry.chat_id,
+                    probe_user_id=probe_uid,
+                )
+                if new_gid is not None:
+                    if await self.access.migrate_group_if_whitelisted(entry.chat_id, new_gid):
+                        migrated_count += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOGGER.warning(
+                "Skipping startup group whitelist migration reconciliation: %s",
+                redact_sensitive_text(str(exc)),
+            )
+        return migrated_count
 
     async def _register_bot_commands(self) -> None:
         if self.bot is None or self.registry is None:
@@ -480,11 +611,24 @@ class Application:
             )
 
             bot_ref = self.bot
+
+            async def _on_group_migrated(old_cid: int, new_cid: int) -> None:
+                if self.access is not None:
+                    await self.access.migrate_group_if_whitelisted(old_cid, new_cid)
+
+            async def _resolve_migrated_group_id(cid: int) -> int | None:
+                return await _probe_group_migration_target(
+                    bot_ref,
+                    cid,
+                    probe_user_id=self._resolve_group_probe_user_id(),
+                )
+
             self.membership = GroupMembershipProber(
                 probe_member=lambda chat_id, user_id: _probe_group_member(
                     bot_ref,
                     chat_id,
                     user_id,
+                    on_group_migrated=_on_group_migrated,
                 ),
             )
             self.access = AccessController(
@@ -492,6 +636,7 @@ class Application:
                 self.runtime_config,
                 self.membership,
                 admin_id=self.bootstrap.telegram_admin_id,
+                group_migration_resolver=_resolve_migrated_group_id,
             )
             self.assembler = InputAssembler(
                 self.storage,
@@ -592,7 +737,8 @@ class Application:
             )
 
             if enable_polling:
-                await self.wait_for_bot_api_ready()
+                bot_me = await self.wait_for_bot_api_ready()
+                await self.reconcile_whitelisted_groups(bot_me)
                 await self._register_bot_commands()
                 self._polling_active = True
                 self._polling_task = asyncio.create_task(

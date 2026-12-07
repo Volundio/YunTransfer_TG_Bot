@@ -267,6 +267,21 @@ class _PrivatePlainTextFilter(Filter):
         return not message.text.lstrip().startswith("/")
 
 
+class _GroupMigrationFilter(Filter):
+    """Match Telegram basic-group -> supergroup migration service messages."""
+
+    async def __call__(self, message: types.Message) -> bool | dict[str, int]:
+        to_id = message.migrate_to_chat_id
+        if isinstance(to_id, int) and not isinstance(to_id, bool) and to_id < 0:
+            if message.chat.id < 0 and message.chat.id != to_id:
+                return {"old_chat_id": message.chat.id, "new_chat_id": to_id}
+        from_id = message.migrate_from_chat_id
+        if isinstance(from_id, int) and not isinstance(from_id, bool) and from_id < 0:
+            if message.chat.id < 0 and from_id != message.chat.id:
+                return {"old_chat_id": from_id, "new_chat_id": message.chat.id}
+        return False
+
+
 async def _invoke_check_access(
     access: Any,
     *,
@@ -300,7 +315,12 @@ async def _invoke_check_access(
 
     allowed = bool(decision.allowed) if hasattr(decision, "allowed") else bool(decision)
     if not allowed:
-        return False, format_error_message(ErrorCode.ACCESS_DENIED, user_id=user_id)
+        return False, format_error_message(
+            ErrorCode.ACCESS_DENIED,
+            user_id=user_id,
+            chat_id=chat_id,
+            chat_type=chat_type,
+        )
     return True, None
 
 
@@ -1152,14 +1172,24 @@ def build_transfer_router(
         err_code = getattr(res, "error_code", None)
         if isinstance(err_code, ErrorCode):
             await message.reply(
-                format_error_message(err_code, user_id=user_id),
+                format_error_message(
+                    err_code,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    chat_type=message.chat.type,
+                ),
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
             return
         if isinstance(err_code, str) and err_code:
             try:
                 await message.reply(
-                    format_error_message(ErrorCode(err_code), user_id=user_id),
+                    format_error_message(
+                        ErrorCode(err_code),
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        chat_type=message.chat.type,
+                    ),
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
                 return
@@ -1178,7 +1208,12 @@ def build_transfer_router(
         mapped_code = action_to_code.get(action)
         if mapped_code is not None:
             await message.reply(
-                format_error_message(mapped_code, user_id=user_id),
+                format_error_message(
+                    mapped_code,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    chat_type=message.chat.type,
+                ),
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
             return
@@ -1194,11 +1229,37 @@ def build_transfer_router(
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
 
+    @router.message(_GroupMigrationFilter())
+    async def handle_group_migration(
+        _message: types.Message,
+        old_chat_id: int,
+        new_chat_id: int,
+    ) -> None:
+        migrate_fn = getattr(access, "migrate_group_if_whitelisted", None)
+        if not callable(migrate_fn):
+            return
+        try:
+            res = migrate_fn(old_chat_id, new_chat_id)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            LOGGER.warning(
+                "Failed handling group migration old_chat=%s new_chat=%s: %s",
+                old_chat_id,
+                new_chat_id,
+                redact_sensitive_text(str(exc)),
+            )
+
     @router.message(_StaticCommandsFilter(("start", "help")))
     async def handle_start_or_help(message: types.Message) -> None:
         if message.from_user is None:
             await message.reply(
-                format_error_message(ErrorCode.ACCESS_DENIED, user_id="未知"),
+                format_error_message(
+                    ErrorCode.ACCESS_DENIED,
+                    user_id="未知",
+                    chat_id=message.chat.id,
+                    chat_type=message.chat.type,
+                ),
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
             return
@@ -1212,7 +1273,13 @@ def build_transfer_router(
         )
         if not allowed:
             await message.reply(
-                deny_msg or format_error_message(ErrorCode.ACCESS_DENIED, user_id=user_id),
+                deny_msg
+                or format_error_message(
+                    ErrorCode.ACCESS_DENIED,
+                    user_id=user_id,
+                    chat_id=message.chat.id,
+                    chat_type=message.chat.type,
+                ),
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
             return
@@ -1232,7 +1299,12 @@ def build_transfer_router(
     ) -> None:
         if message.from_user is None:
             await message.reply(
-                format_error_message(ErrorCode.ACCESS_DENIED, user_id="未知"),
+                format_error_message(
+                    ErrorCode.ACCESS_DENIED,
+                    user_id="未知",
+                    chat_id=message.chat.id,
+                    chat_type=message.chat.type,
+                ),
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
             return
@@ -1248,7 +1320,13 @@ def build_transfer_router(
         )
         if not allowed:
             await message.reply(
-                deny_msg or format_error_message(ErrorCode.ACCESS_DENIED, user_id=user_id),
+                deny_msg
+                or format_error_message(
+                    ErrorCode.ACCESS_DENIED,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                ),
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
             return
@@ -1324,7 +1402,13 @@ def build_transfer_router(
         )
         if not allowed:
             await message.reply(
-                deny_msg or format_error_message(ErrorCode.ACCESS_DENIED, user_id=user_id),
+                deny_msg
+                or format_error_message(
+                    ErrorCode.ACCESS_DENIED,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    chat_type=message.chat.type,
+                ),
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
             return
@@ -1352,7 +1436,13 @@ def build_transfer_router(
         )
         if not allowed:
             await message.reply(
-                deny_msg or format_error_message(ErrorCode.ACCESS_DENIED, user_id=user_id),
+                deny_msg
+                or format_error_message(
+                    ErrorCode.ACCESS_DENIED,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    chat_type=message.chat.type,
+                ),
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
             return
@@ -1416,7 +1506,12 @@ def build_transfer_router(
                 await callback.answer(
                     (
                         deny_msg
-                        or format_error_message(ErrorCode.ACCESS_DENIED, user_id=operator_id)
+                        or format_error_message(
+                            ErrorCode.ACCESS_DENIED,
+                            user_id=operator_id,
+                            chat_id=cb_chat_id,
+                            chat_type=cb_chat_type,
+                        )
                     )[:200],
                     show_alert=True,
                 )

@@ -7,9 +7,11 @@ Depends ONLY on Python 3.12 standard library, `models`, and `membership`
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -88,6 +90,9 @@ def _coerce_list_type(raw: Any) -> AccessListType | None:
     return None
 
 
+logger = logging.getLogger(__name__)
+
+
 class AccessController:
     """Enforces `Admin > Blacklist (one-vote veto) > Whitelist / Open` authorization."""
 
@@ -98,11 +103,13 @@ class AccessController:
         membership: GroupMembershipProber,
         *,
         admin_id: int,
+        group_migration_resolver: Callable[[int], Awaitable[int | None]] | None = None,
     ) -> None:
         self._admin_id = _validate_positive_user_id(admin_id)
         self._storage = storage
         self._runtime_config = runtime_config
         self._membership = membership
+        self._group_migration_resolver = group_migration_resolver
 
     @property
     def admin_id(self) -> int:
@@ -346,25 +353,7 @@ class AccessController:
                 return True if res is None else bool(res)
         raise AttributeError("Storage does not implement delete_access_entry")
 
-    async def add_group(
-        self,
-        chat_id: int,
-        created_by: int | None = None,
-        *,
-        operator_id: int | None = None,
-        now: float | None = None,
-    ) -> GroupWhitelistEntry:
-        """Add negative `chat_id` to `group_whitelist`, enforcing `MAX_GROUP_WHITELIST_COUNT`."""
-        gid = _validate_negative_group_id(chat_id)
-        actor = self._resolve_actor(created_by, operator_id)
-        existing_ids = await self._list_group_ids()
-        if gid not in existing_ids and len(existing_ids) >= MAX_GROUP_WHITELIST_COUNT:
-            raise ValueError(f"Group whitelist limit ({MAX_GROUP_WHITELIST_COUNT}) reached")
-
-        ts = time.time() if now is None else float(now)
-        entry = GroupWhitelistEntry(chat_id=gid, created_at=ts, created_by=actor)
-
-        persisted = False
+    async def _persist_group_entry(self, entry: GroupWhitelistEntry) -> None:
         for method_name in (
             "upsert_group_whitelist",
             "upsert_group_whitelist_entry",
@@ -396,12 +385,113 @@ class AccessController:
                         else:
                             kwargs[p.name] = field_map[p.name]
                 await fn(*args, **kwargs)
-            persisted = True
-            break
+            return
+        raise AttributeError("Storage does not implement upsert_group_whitelist")
 
-        if not persisted:
-            raise AttributeError("Storage does not implement upsert_group_whitelist")
+    async def _delete_group_entry(self, gid: int) -> bool:
+        for method_name in (
+            "delete_group_whitelist",
+            "delete_group_whitelist_entry",
+            "remove_group_whitelist",
+        ):
+            fn = getattr(self._storage, method_name, None)
+            if callable(fn):
+                res = await fn(gid)
+                return True if res is None else bool(res)
+        raise AttributeError("Storage does not implement delete_group_whitelist")
 
+    async def resolve_group_chat_id(self, chat_id: int) -> int:
+        """Resolve an upgraded basic group ID to its canonical `-100...` supergroup ID."""
+        gid = _validate_negative_group_id(chat_id)
+        if self._group_migration_resolver is None:
+            return gid
+        try:
+            migrated = await self._group_migration_resolver(gid)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug(
+                "Group migration resolver failed for chat_id=%s",
+                gid,
+                exc_info=True,
+            )
+            return gid
+        if isinstance(migrated, int) and not isinstance(migrated, bool) and migrated < 0:
+            return migrated
+        return gid
+
+    async def migrate_group_if_whitelisted(self, old_chat_id: int, new_chat_id: int) -> bool:
+        """Atomically replace `old_chat_id -> new_chat_id` iff `old_chat_id` is whitelisted."""
+        old_id = _validate_negative_group_id(old_chat_id)
+        new_id = _validate_negative_group_id(new_chat_id)
+        if old_id == new_id:
+            return False
+
+        migrate_fn = getattr(self._storage, "migrate_whitelisted_group", None)
+        if callable(migrate_fn):
+            migrated = bool(await migrate_fn(old_id, new_id))
+        else:
+            if not await self._is_group_whitelisted(old_id):
+                return False
+            created_by = self._admin_id
+            try:
+                for grp in await self.list_groups():
+                    if grp.chat_id == old_id:
+                        created_by = grp.created_by
+                        break
+            except AttributeError:
+                pass
+            await self._delete_group_entry(old_id)
+            if not await self._is_group_whitelisted(new_id):
+                await self._persist_group_entry(
+                    GroupWhitelistEntry(
+                        chat_id=new_id,
+                        created_at=time.time(),
+                        created_by=created_by,
+                    )
+                )
+            migrated = True
+
+        if migrated:
+            self._membership.invalidate(chat_id=old_id)
+            self._membership.invalidate(chat_id=new_id)
+            logger.info(
+                "Auto-migrated whitelisted group chat_id %d -> %d",
+                old_id,
+                new_id,
+            )
+        return migrated
+
+    async def add_group(
+        self,
+        chat_id: int,
+        created_by: int | None = None,
+        *,
+        operator_id: int | None = None,
+        now: float | None = None,
+    ) -> GroupWhitelistEntry:
+        """Add negative `chat_id` to `group_whitelist`, enforcing `MAX_GROUP_WHITELIST_COUNT`."""
+        raw_gid = _validate_negative_group_id(chat_id)
+        actor = self._resolve_actor(created_by, operator_id)
+        gid = await self.resolve_group_chat_id(raw_gid)
+        if gid != raw_gid:
+            logger.info(
+                "Canonicalized upgraded group chat_id %d -> %d before whitelisting",
+                raw_gid,
+                gid,
+            )
+            await self.migrate_group_if_whitelisted(raw_gid, gid)
+
+        existing_ids = await self._list_group_ids()
+        if gid not in existing_ids and len(existing_ids) >= MAX_GROUP_WHITELIST_COUNT:
+            raise ValueError(f"Group whitelist limit ({MAX_GROUP_WHITELIST_COUNT}) reached")
+
+        ts = time.time() if now is None else float(now)
+        entry = GroupWhitelistEntry(chat_id=gid, created_at=ts, created_by=actor)
+        await self._persist_group_entry(entry)
+
+        if gid != raw_gid:
+            self._membership.invalidate(chat_id=raw_gid)
         self._membership.invalidate(chat_id=gid)
         return entry
 
@@ -414,17 +504,9 @@ class AccessController:
         """Remove `chat_id` from `group_whitelist` and invalidate its membership cache."""
         _ = operator_id
         gid = _validate_negative_group_id(chat_id)
-        for method_name in (
-            "delete_group_whitelist",
-            "delete_group_whitelist_entry",
-            "remove_group_whitelist",
-        ):
-            fn = getattr(self._storage, method_name, None)
-            if callable(fn):
-                res = await fn(gid)
-                self._membership.invalidate(chat_id=gid)
-                return True if res is None else bool(res)
-        raise AttributeError("Storage does not implement delete_group_whitelist")
+        res = await self._delete_group_entry(gid)
+        self._membership.invalidate(chat_id=gid)
+        return res
 
     async def reset_to_initial(
         self,

@@ -304,6 +304,23 @@ ERROR_MESSAGES: dict[ErrorCode, str] = {
 
 def format_error_message(code: ErrorCode, **kwargs: Any) -> str:
     """Render user-safe localized error text without leaking internal details."""
+    if code == ErrorCode.ACCESS_DENIED:
+        chat_id = kwargs.get("chat_id")
+        raw_chat_type = kwargs.get("chat_type")
+        chat_type = str(raw_chat_type).lower() if raw_chat_type is not None else ""
+        is_group = chat_type in ("group", "supergroup") or (
+            not chat_type
+            and isinstance(chat_id, int)
+            and not isinstance(chat_id, bool)
+            and chat_id < 0
+        )
+        if is_group and isinstance(chat_id, int) and not isinstance(chat_id, bool) and chat_id < 0:
+            uid = kwargs.get("user_id", "")
+            return (
+                f"⛔ 无访问权限（你的 Telegram ID：{uid}，"
+                f"当前群组 ID：{chat_id}）。如需开通请联系管理员。"
+            )
+
     template = ERROR_MESSAGES[code]
     safe_kwargs = {
         "user_id": "",
